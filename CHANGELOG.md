@@ -46,6 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Supports Python 3.15: `requires-python` is `>=3.11,<3.16` and CI tests 3.11 through 3.15.
 - CLI restructured from 7 top-level commands to 3: `info` absorbs `extract` (hash lines go to stdout automatically), `advanced` absorbs `decode`, `collide`, `bypass`, `decrypt`
 - Dropped `pycryptodome` dependency — sole usage (2-key 3DES-ECB in ULS password decode) replaced by `cryptography`'s TripleDES, which accepts 16-byte keys directly with identical output
 - Four independent RC4 implementations (`rc4legacy`, `msisam`, `uls`, `formats/access`) consolidated into one canonical pure-Python implementation in `ciphers.py`

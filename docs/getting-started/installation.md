@@ -41,7 +41,7 @@ Source and lockfile installs track `olefile` from its upstream Git HEAD (pinned 
 
 ## Requirements
 
-Python 3.11 or newer (`requires-python = ">=3.11"`; the package is tested on 3.11 through 3.14). uv will download a suitable interpreter for you if the host does not already have one.
+Python 3.11 or newer (`requires-python = ">=3.11"`; the package is tested on 3.11 through 3.15). uv will download a suitable interpreter for you if the host does not already have one.
 
 The six runtime dependencies are pulled in automatically and need no extra flags:
 
