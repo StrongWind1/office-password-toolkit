@@ -815,7 +815,7 @@ def _ppt_offset_to_current_edit(current_user: bytes) -> int | None:
     """Read ``offsetToCurrentEdit`` from the CurrentUserAtom."""
     if len(current_user) < _CURRENTUSER_EDIT_OFFSET + 4:
         return None
-    return cast("int", struct.unpack_from("<I", current_user, _CURRENTUSER_EDIT_OFFSET)[0])
+    return struct.unpack_from("<I", current_user, _CURRENTUSER_EDIT_OFFSET)[0]
 
 
 def _ppt_parse_rh(data: bytes, offset: int) -> tuple[int, int] | None:
