@@ -543,7 +543,7 @@ The exit code contract is shared across all commands. Each command reaches only 
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | `ok` | Success |
-| 1 | `error` | General error (unexpected failure) |
+| 1 | `error` | General error, including a file that was recognised but could not be parsed (truncated, damaged, or over a safety limit) |
 | 2 | `unsupported` | Container recognised, but its gate/scheme is not yet handled |
 | 3 | `not encrypted` | File carries no password/protection gate |
 | 4 | `crack required` | Hashes emitted, no plaintext produced — hand them to hashcat |

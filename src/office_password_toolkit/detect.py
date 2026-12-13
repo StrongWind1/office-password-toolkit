@@ -33,6 +33,7 @@ from office_password_toolkit.constants import (
     MAGIC_PST,
     MAGIC_ZIP,
 )
+from office_password_toolkit.errors import UnreadableFileError
 from office_password_toolkit.formats import handler_for
 from office_password_toolkit.formats.base import HandlerNotImplementedError
 from office_password_toolkit.models import ContainerKind, DetectResult, Product
@@ -145,10 +146,19 @@ def detect(path: Path) -> DetectResult:
     because gate enumeration is more expensive and not always needed. To enumerate gates,
     call ``handler_for(result.container).gates(path)`` on the result's container, or use
     the CLI ``info`` command which does this automatically.
+
+    A recognised container that cannot be parsed does not raise: the result carries
+    the reason in :attr:`~DetectResult.error`, and ``encrypted`` is then unknown.
     """
     header = _read_header(path)
     container = _classify(header)
-    encrypted = _is_encrypted(path, container)
+    error: str | None = None
+    try:
+        encrypted = _is_encrypted(path, container)
+    except UnreadableFileError as exc:
+        # Unknown is not the same as "not encrypted": report it, do not guess.
+        encrypted = False
+        error = str(exc)
     product = detect_product(path, container)
     return DetectResult(
         path=str(path),
@@ -156,6 +166,7 @@ def detect(path: Path) -> DetectResult:
         extension=path.suffix.lower(),
         encrypted=encrypted,
         product=product,
+        error=error,
     )
 
 

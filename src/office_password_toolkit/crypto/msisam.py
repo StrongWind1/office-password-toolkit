@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 from office_password_toolkit.crypto.ciphers import rc4 as _rc4
 from office_password_toolkit.crypto.hashes import digest as _digest
+from office_password_toolkit.errors import WrongPasswordError
 
 # --- Constants (Jackcess MSISAMCryptCodecHandler / thewd-hub moneyCrk) --------
 
@@ -172,7 +173,7 @@ def decrypt_file(data: bytes, password: str) -> bytes:
 
     if not verify_password(params, password):
         msg = "Incorrect password"
-        raise ValueError(msg)
+        raise WrongPasswordError(msg)
 
     digest = _password_digest(password, use_sha1=params.use_sha1)
     result = bytearray(data)

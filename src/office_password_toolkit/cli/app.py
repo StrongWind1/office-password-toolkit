@@ -22,6 +22,7 @@ Exit codes are defined in :mod:`office_password_toolkit.constants`.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -34,7 +35,7 @@ import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final, ParamSpec
 
 import olefile
 import typer
@@ -58,9 +59,11 @@ from office_password_toolkit.decrypt import decrypt_file
 from office_password_toolkit.defaults import default_passwords
 from office_password_toolkit.detect import classify_container
 from office_password_toolkit.detect import detect as detect_file
+from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
 from office_password_toolkit.extract import extract_hashes
 from office_password_toolkit.formats import handler_for
 from office_password_toolkit.formats.access import AccessEngine, decode_jet_password, read_header
+from office_password_toolkit.formats.base import HandlerNotImplementedError
 from office_password_toolkit.models import (
     ContainerKind,
     GateType,
@@ -73,6 +76,8 @@ from office_password_toolkit.models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from office_password_toolkit.formats.base import FormatHandler
     from office_password_toolkit.models import DetectResult, ExtractedHash, Gate
 
@@ -81,6 +86,8 @@ if TYPE_CHECKING:
 # ``--debug`` / ``-d`` global flag flips it to DEBUG; without it, no messages
 # propagate (NullHandler default).
 logger = logging.getLogger("opt")
+
+_P = ParamSpec("_P")
 
 # --- Rich consoles -----------------------------------------------------------
 # Everything human-facing lands on stderr so that stdout stays clean for piping.
@@ -749,15 +756,17 @@ def _candidate_passwords(password: str | None, wordlist: Path | None) -> list[st
 def _decrypt_with_candidates(path: Path, out: Path, candidates: list[str]) -> bool:
     """Try each candidate password in order; return ``True`` on the first that decrypts.
 
-    Stops at the first success (short-circuit).  On ``ValueError`` the candidate
-    is wrong and the next one is tried; all other exceptions propagate.
+    Stops at the first success (short-circuit).  Only ``WrongPasswordError``
+    means "try the next candidate".  Every other exception is a reason the file
+    cannot be decrypted at all and propagates, so that a correct password is
+    never reported as wrong.
     """
     total = len(candidates)
     for i, candidate in enumerate(candidates):
         logger.debug("trying candidate %d/%d", i + 1, total)
         try:
             decrypt_file(path, out, candidate)
-        except ValueError:
+        except WrongPasswordError:
             continue
         else:
             logger.debug("candidate %d/%d: decrypt succeeded", i + 1, total)
@@ -767,35 +776,48 @@ def _decrypt_with_candidates(path: Path, out: Path, candidates: list[str]) -> bo
 
 
 def _get_gates(path: Path) -> list[Gate]:
-    """Enumerate all gates for ``path``, returning an empty list on any failure.
+    """Enumerate all gates for ``path``.
 
-    This is the safe wrapper around ``handler.gates()`` that never raises --
-    used by the ``info`` and ``unlock`` commands where a gate-enumeration failure
-    should degrade gracefully, not crash the batch.
+    An empty list means the file was examined and carries no gate.  A file that
+    could not be examined raises :class:`UnreadableFileError` instead: "could
+    not parse" must never be rendered as "no protection".  An unrecognised
+    container has no handler and therefore no gates.
     """
+    result = detect_file(path)
+    if result.error is not None:
+        raise UnreadableFileError(result.error)
+    handler = handler_for(result.container)
+    if handler is None:
+        logger.debug("no handler for container %s", result.container.value)
+        return []
     try:
-        result = detect_file(path)
-        handler = handler_for(result.container)
-        if handler is None:
-            logger.debug("no handler for container %s", result.container.value)
-            return []
         return handler.gates(path)
+    except (UnreadableFileError, HandlerNotImplementedError):
+        raise
     except Exception as exc:
         logger.debug("gate enumeration failed for %s: %s", path, exc)
-        return []
+        msg = f"protection could not be examined ({type(exc).__name__}: {exc})"
+        raise UnreadableFileError(msg) from exc
 
 
 def _extract_hashes_safe(path: Path) -> list[ExtractedHash]:
-    """Extract hashes for ``path``, returning an empty list on any failure.
+    """Extract hashes for ``path``, returning an empty list when none can be produced.
 
-    The safe wrapper around ``extract_hashes()`` for batch contexts where a
-    single file's extraction failure must not abort the run.
+    "No handler" and "extraction not supported for this scheme" yield an empty
+    list.  A file that cannot be parsed raises :class:`UnreadableFileError`,
+    the same as :func:`_get_gates`.
     """
     try:
         return extract_hashes(path)
+    except UnreadableFileError:
+        raise
+    except (NotImplementedError, LookupError) as exc:
+        logger.debug("hash extraction not available for %s: %s", path, exc)
+        return []
     except Exception as exc:
         logger.debug("hash extraction failed for %s: %s", path, exc)
-        return []
+        msg = f"hashes could not be extracted ({type(exc).__name__}: {exc})"
+        raise UnreadableFileError(msg) from exc
 
 
 def _emit_hashes(path: Path) -> None:
@@ -926,7 +948,7 @@ def _info_print_single(file_result: _FileResult) -> None:
     """Print detailed single-file info output to stderr."""
     _err.print(f"[bold]{_file_header(file_result.path, file_result.product, encrypted=file_result.encrypted)}[/]")
     if file_result.error is not None:
-        _err.print(f"  [red]Error: {file_result.error}[/]")
+        _err.print(f"  [red]Could not read this file:[/] {file_result.error}")
         return
     if not file_result.gates:
         _err.print("  No protection.")
@@ -943,7 +965,9 @@ def _info_print_table_line(file_result: _FileResult, pad_to: int) -> None:
     """Print one compact table line for multi-file info output to stderr."""
     status_word = _file_status_word(file_result.gates)
     if file_result.error is not None:
-        summary = f"error: {file_result.error}"
+        # Never show the "no protection" status word for a file that was not examined.
+        status_word = "unreadable"
+        summary = file_result.error
     elif not file_result.gates:
         summary = ""
     else:
@@ -992,12 +1016,28 @@ def _info_one_file(args: tuple[Path, bool]) -> _FileResult:
     ``ProcessPoolExecutor`` can pickle it with ``forkserver``.
     """
     path, use_unified = args
+    return _examine_file(path, use_unified=use_unified, want_hash=True)
+
+
+def _examine_file(path: Path, *, use_unified: bool, want_hash: bool) -> _FileResult:
+    """Detect one file, enumerate its gates and pick its hash line.
+
+    A file that cannot be read yields a result with ``error`` set, keeping
+    whatever was learned about its container and product, so it is reported as
+    unreadable and never as unprotected.
+    """
     try:
         result = detect_file(path)
-        gates = _get_gates(path)
-        hash_line = _pick_hash_line(path, use_unified=use_unified)
-    except Exception as exc:
+    except OSError as exc:
         return _FileResult(path=path, product=Product.UNKNOWN, container=ContainerKind.UNKNOWN, encrypted=False, gates=[], hash_line=None, error=str(exc))
+    _log_detect_result(result)
+    try:
+        gates = _get_gates(path)
+        _log_gates(gates)
+        hash_line = _pick_hash_line(path, use_unified=use_unified) if want_hash else None
+    except (UnreadableFileError, OSError) as exc:
+        logger.debug("error processing %s: %s", path, exc)
+        return _FileResult(path=path, product=result.product, container=result.container, encrypted=result.encrypted, gates=[], hash_line=None, error=str(exc))
     return _FileResult(path=path, product=result.product, container=result.container, encrypted=result.encrypted, gates=gates, hash_line=hash_line)
 
 
@@ -1061,16 +1101,7 @@ def info(
     else:
         for path in files:
             logger.debug("processing: %s", path)
-            try:
-                result = detect_file(path)
-                _log_detect_result(result)
-                gates = _get_gates(path)
-                _log_gates(gates)
-                hash_line = _pick_hash_line(path, use_unified=use_unified) if not no_hash else None
-                file_result = _FileResult(path=path, product=result.product, container=result.container, encrypted=result.encrypted, gates=gates, hash_line=hash_line)
-            except Exception as exc:
-                logger.debug("error processing %s: %s", path, exc)
-                file_result = _FileResult(path=path, product=Product.UNKNOWN, container=ContainerKind.UNKNOWN, encrypted=False, gates=[], hash_line=None, error=str(exc))
+            file_result = _examine_file(path, use_unified=use_unified, want_hash=not no_hash)
             results.append(file_result)
             if json_output:
                 _info_emit_json(file_result, use_unified=use_unified, json_records=json_records)
@@ -1083,6 +1114,10 @@ def info(
 
     if json_output and not quiet:
         sys.stderr.write(json.dumps({"files": json_records}, indent=2) + "\n")
+
+    # A file that could not be read is not a clean result: say so in the exit code.
+    if any(r.error is not None for r in results):
+        raise typer.Exit(code=EXIT_ERROR)
 
 
 # ==========================================================================
@@ -1184,6 +1219,11 @@ def _unlock_decrypt(
     except (NotImplementedError, LookupError, SystemExit) as exc:
         logger.debug("decrypt unavailable: %s", exc)
         opened = False
+    except ValueError as exc:
+        # Not a wrong password (that is WrongPasswordError, handled per candidate):
+        # the file cannot be decrypted at all, so do not tell the user to crack it.
+        _err.print(f"  [red]Decryption failed:[/] {exc}")
+        return None, EXIT_UNSUPPORTED
 
     if opened:
         logger.debug("decrypted %s -> %s", source, decrypt_target)
@@ -1398,7 +1438,13 @@ def unlock(
     worst_exit = EXIT_OK
 
     for path in files:
-        file_exit = _unlock_one_file(path, out=out, password=password, wordlist=wordlist, remove_signatures=remove_signatures, force=force, stats=stats)
+        try:
+            file_exit = _unlock_one_file(path, out=out, password=password, wordlist=wordlist, remove_signatures=remove_signatures, force=force, stats=stats)
+        except UnreadableFileError as exc:
+            # Raised before or after the per-file header, so name the file again.
+            _err.print(f"  [red]Could not read {path.name}:[/] {exc}")
+            stats.errors += 1
+            file_exit = EXIT_ERROR
         worst_exit = max(worst_exit, file_exit)
 
     if len(files) > 1:
@@ -1412,10 +1458,28 @@ def unlock(
 # ==========================================================================
 # advanced subcommand group
 # ==========================================================================
+def _fail_on_unreadable(command: Callable[_P, None]) -> Callable[_P, None]:
+    """Turn an :class:`UnreadableFileError` from a single-file command into a clear error exit.
+
+    The expert commands act on one file.  When that file cannot be parsed they
+    must say so and exit non-zero; they must not report it as unprotected.
+    """
+
+    @functools.wraps(command)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> None:
+        try:
+            command(*args, **kwargs)
+        except UnreadableFileError as exc:
+            _err.print(f"[red]Could not read the file:[/] {exc}")
+            typer.echo("unreadable")
+            raise typer.Exit(code=EXIT_ERROR) from exc
+
+    return wrapper
 
 
 # --- advanced extract --------------------------------------------------------
 @advanced_app.command(name="extract")
+@_fail_on_unreadable
 def adv_extract(
     path: _InputFile,
     *,
@@ -1528,6 +1592,7 @@ def _decode_ole(path: Path, out: Path | None, *, force: bool) -> None:
 
 
 @advanced_app.command(name="decode")
+@_fail_on_unreadable
 def adv_decode(
     path: _InputFile,
     out: Annotated[
@@ -1608,6 +1673,7 @@ def _collide_ole(handler: FormatHandler, path: Path) -> bool:
 
 
 @advanced_app.command(name="collide")
+@_fail_on_unreadable
 def adv_collide(path: _InputFile) -> None:
     """Mint a password that satisfies a tiny verifier -- instant, read-only.
 
@@ -1632,6 +1698,7 @@ def adv_collide(path: _InputFile) -> None:
 
 # --- advanced bypass ---------------------------------------------------------
 @advanced_app.command(name="bypass")
+@_fail_on_unreadable
 def adv_bypass(
     path: _InputFile,
     out: Annotated[
@@ -1671,6 +1738,7 @@ def adv_bypass(
 
 # --- advanced strip ----------------------------------------------------------
 @advanced_app.command(name="strip")
+@_fail_on_unreadable
 def adv_strip(
     path: _InputFile,
     out: Annotated[
@@ -1702,6 +1770,7 @@ def adv_strip(
 
 # --- advanced decrypt --------------------------------------------------------
 @advanced_app.command(name="decrypt")
+@_fail_on_unreadable
 def adv_decrypt(
     path: _InputFile,
     out: Annotated[
@@ -1739,6 +1808,11 @@ def adv_decrypt(
         opened = _decrypt_with_candidates(path, target, candidates)
     except (NotImplementedError, LookupError) as exc:
         _err.print(f"[yellow]{exc}[/]")
+        raise typer.Exit(code=EXIT_UNSUPPORTED) from exc
+    except ValueError as exc:
+        # Any ValueError other than WrongPasswordError: the file cannot be
+        # decrypted at all, which is different from "no candidate matched".
+        _err.print(f"[red]Decryption failed:[/] {exc}")
         raise typer.Exit(code=EXIT_UNSUPPORTED) from exc
 
     if not opened:
@@ -1809,16 +1883,23 @@ def _check_zip_manifest(zf: zipfile.ZipFile) -> str | None:
 
 
 def _verify_password_against_file(path: Path, password: str) -> bool:
-    """Try to decrypt ``path`` with ``password`` into a temporary file.
+    """Test ``password`` against ``path`` without keeping any output.
 
-    Returns ``True`` when decryption succeeds (the password is correct),
-    ``False`` otherwise.  The temporary output is discarded immediately.
+    Uses the handler's own ``verify_password`` when it has one (a format whose
+    password can be checked even though its content cannot be decrypted here),
+    otherwise decrypts into a temporary file that is discarded.
+
+    Returns ``False`` only when the password was tested and is wrong.  Any other
+    failure propagates, so "could not test" is never reported as "invalid".
     """
+    verify = getattr(handler_for(detect_file(path).container), "verify_password", None)
+    if verify is not None:
+        return bool(verify(path, password))
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_out = Path(tmpdir) / f"verify{path.suffix}"
         try:
             decrypt_file(path, tmp_out, password)
-        except (ValueError, NotImplementedError, LookupError, OSError):
+        except WrongPasswordError:
             return False
         else:
             return True
@@ -1852,17 +1933,23 @@ def _verify_encrypted_with_password(path: Path, password: str | None) -> None:
         typer.echo("still encrypted")
         raise typer.Exit(code=EXIT_CRACK_REQUIRED)
 
-    valid = _verify_password_against_file(path, password)
+    try:
+        valid = _verify_password_against_file(path, password)
+    except (ValueError, NotImplementedError, LookupError, OSError) as exc:
+        _err.print(f"[yellow]still encrypted:[/] {path} -- the password could not be tested: {exc}")
+        typer.echo("still encrypted: password not tested")
+        raise typer.Exit(code=EXIT_UNSUPPORTED) from exc
     if valid:
-        _err.print(f"[green]still encrypted:[/] {path} -- password is correct (decryption succeeded)")
+        _err.print(f"[green]still encrypted:[/] {path} -- password is correct")
         typer.echo("still encrypted: password valid")
     else:
-        _err.print(f"[yellow]still encrypted:[/] {path} -- password is incorrect or unsupported")
+        _err.print(f"[yellow]still encrypted:[/] {path} -- password is incorrect")
         typer.echo("still encrypted: password invalid")
         raise typer.Exit(code=EXIT_CRACK_REQUIRED)
 
 
 @advanced_app.command(name="verify")
+@_fail_on_unreadable
 def adv_verify(
     path: _InputFile,
     *,
@@ -1930,6 +2017,7 @@ def adv_verify(
 
 # --- advanced detail ---------------------------------------------------------
 @advanced_app.command(name="detail")
+@_fail_on_unreadable
 def adv_detail(path: _InputFile) -> None:
     """Show detailed per-gate breakdown for a single file.
 

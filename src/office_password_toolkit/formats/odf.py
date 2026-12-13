@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Final
 from typing_extensions import override
 
 from office_password_toolkit.crypto import odf
+from office_password_toolkit.errors import WrongPasswordError
 from office_password_toolkit.formats.base import FormatHandler
 from office_password_toolkit.models import ContainerKind, ExtractedHash, Gate, GateType, HashScheme, RecoveryClass
 
@@ -477,7 +478,7 @@ class OdfHandler(FormatHandler):
         if primary_ciphertext is None or not odf.verify(primary, password, primary_ciphertext):
             logger.debug("decrypt: password rejected")
             msg = f"incorrect password for {path}"
-            raise ValueError(msg)
+            raise WrongPasswordError(msg)
         logger.debug("decrypt: password accepted, decrypting %d members", len(entries))
 
         replacements: dict[str, bytes] = {}
