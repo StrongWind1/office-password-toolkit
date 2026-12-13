@@ -57,6 +57,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- PowerPoint 97-2003: a modify password is found, including in decks PowerPoint encrypted with its built-in default password, and `unlock` / `bypass` remove it. The atom is located by its record path; a slide hyperlink is no longer reported as a modify password or damaged by `bypass`.
+- PowerPoint 97-2003: `decrypt` also decrypts the images and restores the document properties, and the output is written as one unencrypted edit, so decrypted presentations open in other readers. Decryption and hash extraction no longer depend on PowerPoint's own record order, and the 40-bit hash line carries the second block of the right object.
+- PowerPoint 97-2003: a locked VBA project is reported, its hashcat 110 hash extracted, and the lock removed.
+- VBA projects in `.doc` / `.xls`: only a project that is actually locked is reported, an unlocked one is left byte-identical by `bypass`, and removing a lock writes the state the VBA editor itself writes. A project password stored in clear is shown.
+- Rights-managed (IRM) documents are detected from their data-space transform and reported as encrypted and not recoverable, never as strippable. Binary documents signed with `_xmlsignatures` are reported as signed, and `--remove-signatures` removes both signature forms.
+- Microsoft Project: the Project 2000-2003 password decode is no longer applied to later formats, which are reported as password-protected and not handled.
+- `bypass` on a still-encrypted presentation, a rights-managed file or a password-protected Project file fails with a reason instead of copying the file.
 - ODF: decrypting a LibreOffice whole-package encrypted document writes the document itself instead of its encrypted wrapper, so sheet and section protection inside it is found and can be stripped. This shape is what current LibreOffice writes by default.
 - ODF: files encrypted with Blowfish decrypt with the correct password and their hash lines load in hashcat mode 18600; a missing `manifest:key-size` now takes the specification default instead of 0.
 - ODF: a correct password is no longer rejected for members that compress to under 1 KB (the checksum is taken over the unpadded data), `content.xml` is the first hash emitted, and a hashcat mode is given only to lines hashcat can crack.
