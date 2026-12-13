@@ -60,12 +60,6 @@ from typing import TYPE_CHECKING
 
 from typing_extensions import override
 
-# The ACE 2010+ per-page decrypt reuses the vetted agile KDF and AES-CBC helpers
-# from ecma376 rather than re-deriving the spin loop here (getting prepend-vs-append
-# wrong silently breaks the key). The underscore-prefixed names are internal helpers
-# of that module, but its public surface (parse/verify/decrypt_package) cannot hand
-# back the bare bulk key that the Access per-page blockKey deviation needs, so we
-# bind them directly. They map 1:1 to Jackcess's AgileEncryptionProvider derivation.
 from office_password_toolkit.crypto.ciphers import aes_cbc_decrypt as _aes_cbc_decrypt
 from office_password_toolkit.crypto.ciphers import rc4 as _rc4
 from office_password_toolkit.crypto.ecma376 import (
@@ -94,6 +88,14 @@ from office_password_toolkit.crypto.rc4legacy import (
     unified_rc4_office_line,
 )
 from office_password_toolkit.crypto.vba import extract_vba_hash, unified_vba_line
+
+# The ACE 2010+ per-page decrypt reuses the vetted agile KDF and AES-CBC helpers
+# from ecma376 rather than re-deriving the spin loop here (getting prepend-vs-append
+# wrong silently breaks the key). The underscore-prefixed names are internal helpers
+# of that module, but its public surface (parse/verify/decrypt_package) cannot hand
+# back the bare bulk key that the Access per-page blockKey deviation needs, so we
+# bind them directly. They map 1:1 to Jackcess's AgileEncryptionProvider derivation.
+from office_password_toolkit.errors import WrongPasswordError
 from office_password_toolkit.formats.base import FormatHandler, HandlerNotImplementedError
 from office_password_toolkit.models import ContainerKind, ExtractedHash, Gate, GateType, HashScheme, RecoveryClass
 
@@ -711,7 +713,7 @@ def _decrypt_ace_2010(path: Path, out: Path, password: str, header: AccessHeader
         raise ValueError(msg)
     if not verify_password(info, password):
         msg = "incorrect password: agile verifier check failed"
-        raise ValueError(msg)
+        raise WrongPasswordError(msg)
     cipher = _ace_page_cipher(info, password, encoding_key)
     data = path.read_bytes()
     decrypted = bytearray(data[:HEADER_PAGE_SIZE])  # page 0 stays the plaintext descriptor
@@ -750,7 +752,7 @@ def _decrypt_ace_2007(path: Path, out: Path, password: str, header: AccessHeader
         raise TypeError(msg)
     if not rc4_cryptoapi_verify(password, salt, key_bits, enc_verifier, enc_verifier_hash):
         msg = "incorrect password: RC4 CryptoAPI verifier check failed"
-        raise ValueError(msg)
+        raise WrongPasswordError(msg)
     encoding_key = _read_encoding_key(header.first_page)
     encoding_key_int = int.from_bytes(encoding_key, "little")
     data = path.read_bytes()
@@ -928,5 +930,5 @@ class AccessHandler(FormatHandler):
         decode = decode_jet_password(header)
         if decode.recovered is not None and password and password != decode.recovered:
             msg = "supplied password does not match the decoded Jet database password"
-            raise ValueError(msg)
+            raise WrongPasswordError(msg)
         shutil.copyfile(path, out)

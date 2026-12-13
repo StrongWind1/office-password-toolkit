@@ -42,6 +42,7 @@ from enum import StrEnum
 from typing import Final
 
 from office_password_toolkit.crypto import ciphers, hashes
+from office_password_toolkit.errors import WrongPasswordError
 
 logger = logging.getLogger(__name__)
 
@@ -594,7 +595,7 @@ def decrypt_package(info: EncryptionInfo, password: str, encrypted_package: byte
     logger.debug("decrypt_package: kind=%s keyBits=%d", info.kind.value, info.key_bits)
     if not verify_password(info, password):
         msg = "incorrect password: verifier check failed"
-        raise ValueError(msg)
+        raise WrongPasswordError(msg)
     if info.kind is EncryptionKind.STANDARD:
         return _decrypt_package_standard(info, password, encrypted_package)
     return _decrypt_package_agile(info, password, encrypted_package)

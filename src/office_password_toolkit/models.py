@@ -197,6 +197,10 @@ class DetectResult:
     CLI ``info`` command. ``encrypted`` reflects document-open encryption only (keyed
     ciphertext); protection-only files report ``False`` here and surface their gates
     through the handler's ``gates()`` method instead.
+
+    ``error`` is set when the container was recognised but could not be parsed
+    (truncated, damaged, or refused by a safety limit). ``encrypted`` carries no
+    information in that case: the file's protection is unknown, not absent.
     """
 
     path: str
@@ -205,6 +209,7 @@ class DetectResult:
     encrypted: bool
     gates: list[Gate] = field(default_factory=list)
     product: Product = Product.UNKNOWN
+    error: str | None = None
 
 
 # --- Status/scheme mapping for CLI output -----------------------------------

@@ -17,6 +17,7 @@ from office_password_toolkit.bypass import bypass_file
 from office_password_toolkit.decrypt import decrypt_file
 from office_password_toolkit.defaults import default_passwords
 from office_password_toolkit.detect import detect, detect_product
+from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
 from office_password_toolkit.extract import extract_hashes
 from office_password_toolkit.formats import FormatHandler, handler_for
 from office_password_toolkit.formats.base import HandlerNotImplementedError
@@ -50,6 +51,8 @@ __all__ = [
     "Product",
     "RecoveryClass",
     "Status",
+    "UnreadableFileError",
+    "WrongPasswordError",
     "__version__",
     "bypass_file",
     "decrypt_file",

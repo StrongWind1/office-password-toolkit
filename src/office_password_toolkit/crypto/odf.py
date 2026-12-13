@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from office_password_toolkit.crypto.ciphers import InvalidTag, aes_cbc_decrypt, aes_gcm_decrypt, blowfish_cfb_decrypt
 from office_password_toolkit.crypto.hashes import argon2id, compare_digest, pbkdf2_hmac_sha1
 from office_password_toolkit.crypto.hashes import digest as _digest
+from office_password_toolkit.errors import WrongPasswordError
 
 __all__ = [
     "OdfEntry",
@@ -389,13 +390,13 @@ def decrypt_entry(entry: OdfEntry, password: str, ciphertext: bytes, *, verify: 
             plaintext = _gcm_decrypt(entry, key, ciphertext)
         except InvalidTag as exc:
             msg = f"incorrect password for ODF member {entry.full_path!r}: GCM authentication tag mismatch"
-            raise ValueError(msg) from exc
+            raise WrongPasswordError(msg) from exc
         return _inflate(plaintext)
 
     plaintext = _decrypt_cipher(entry, key, ciphertext)
     if verify and not compare_digest(_plaintext_checksum(entry, plaintext), entry.checksum):
         msg = f"incorrect password for ODF member {entry.full_path!r}: checksum mismatch"
-        raise ValueError(msg)
+        raise WrongPasswordError(msg)
     return _inflate(plaintext)
 
 

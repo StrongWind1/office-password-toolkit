@@ -46,6 +46,7 @@ from office_password_toolkit.constants import (
 from office_password_toolkit.crypto import ecma376, rc4legacy, vba, xor
 from office_password_toolkit.crypto import mpp as mpp_crypto
 from office_password_toolkit.crypto.rc4legacy import Rc4Scheme, Rc4StreamParams
+from office_password_toolkit.errors import WrongPasswordError
 from office_password_toolkit.formats.base import FormatHandler, HandlerNotImplementedError
 from office_password_toolkit.models import (
     ContainerKind,
@@ -1536,7 +1537,7 @@ class OleHandler(FormatHandler):
             out.write_bytes(plaintext)
             return
         msg = "incorrect password: no candidate opened the package"
-        raise ValueError(msg)
+        raise WrongPasswordError(msg)
 
     # --- Legacy binary ---------------------------------------------------------
 
@@ -1840,7 +1841,7 @@ class OleHandler(FormatHandler):
         used = next((c for c in _default_candidates(_LegacyApp.XLS, password) if _xls_xor_password_ok(c, key, verif16)), None)
         if used is None:
             msg = "incorrect password: no candidate matched the XOR verifier"
-            raise ValueError(msg)
+            raise WrongPasswordError(msg)
         array = xor.create_xor_array_method1(used)
         name = next(n for n in _WORKBOOK_STREAMS if _read_stream(ole, n) is not None)
         return {name: _decode_xls_xor(workbook, array)}
@@ -1850,7 +1851,7 @@ class OleHandler(FormatHandler):
         used = next((c for c in _default_candidates(_LegacyApp.DOC, password) if _doc_xor_password_ok(c, fib.l_key)), None)
         if used is None:
             msg = "incorrect password: candidate did not match the XOR lKey verifier"
-            raise ValueError(msg)
+            raise WrongPasswordError(msg)
         array = xor.create_xor_array_method1(used)
         result: dict[str, bytes] = {}
         word_document = _read_stream(ole, _WORD_DOCUMENT)
@@ -1873,7 +1874,7 @@ class OleHandler(FormatHandler):
             if open_info.verify(candidate):
                 return candidate
         msg = "incorrect password: no candidate opened the document"
-        raise ValueError(msg)
+        raise WrongPasswordError(msg)
 
     def _decrypt_legacy_streams(self, ole: olefile.OleFileIO, app: str | None, password: str, open_info: _Rc4Open) -> dict[str, bytes]:
         """Produce the decrypted stream overrides for the legacy app."""
