@@ -26,6 +26,10 @@ MAGIC_OLE_CFB: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 MAGIC_ZIP: Final = b"PK\x03\x04"
 # OneNote revision store ([MS-ONESTORE]) header GUID (first 16 bytes).
 MAGIC_ONENOTE: Final = b"\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d\xae\xb1\x53\x78\xd0\x29\x96\xd3"
+# OneNote table of contents (``.onetoc2``): the same revision-store format with its
+# own file-type GUID {43FF2FA1-EFD9-4C76-9EE2-10EA5722765F}. It indexes a notebook's
+# sections and cannot itself be password-protected.
+MAGIC_ONENOTE_TOC2: Final = b"\xa1\x2f\xff\x43\xd9\xef\x76\x4c\x9e\xe2\x10\xea\x57\x22\x76\x5f"
 # Outlook PST/OST ([MS-PST]) -- "!BDN" sentinel at offset 0.
 MAGIC_PST: Final = b"!BDN"
 # Access Jet/ACE database -- the engine-name string at header offset 0x04

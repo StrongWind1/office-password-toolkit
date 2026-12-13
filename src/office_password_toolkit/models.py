@@ -260,30 +260,81 @@ _GATE_SCHEME_NAMES: Final[dict[GateType, str]] = {
 }
 
 
-def gate_status(gate: Gate) -> Status:
+# Open-password gates that are not real encryption have no hash scheme, so their
+# tag comes from the container that carries them.
+_OPEN_TAG_BY_CONTAINER: Final[dict[ContainerKind, str]] = {
+    ContainerKind.ACCESS: "jet-password",
+    ContainerKind.ACCESS_MDW: "workgroup-password",
+    ContainerKind.PST: "pst-advisory",
+    ContainerKind.OLE_CFB: "xor-obfuscation",
+}
+_PROJECT_OPEN_TAG: Final = "project-password"
+_POWERPOINT_MODIFY_TAG: Final = "modify"
+
+# A modify password stored in the clear is named for the application that wrote it.
+_CLEARTEXT_MODIFY_TAGS: Final[dict[Product, str]] = {
+    Product.WORD: "cleartext-write",
+    Product.POWERPOINT: "cleartext-modify",
+}
+
+
+def gate_status(gate: Gate, container: ContainerKind | None = None) -> Status:
     """Map a gate to its CLI output status (encrypted/removable/trivial/info/blocked)."""
     # IRM and signatures are always info/blocked regardless of recovery class.
     if gate.gate is GateType.IRM:
         return Status.BLOCKED
     if gate.gate in (GateType.SIGNATURE, GateType.MAIL_BODY):
         return Status.INFO
+    # The PST password is a CRC-32 that encrypts nothing: instantly reversible.
+    if container is ContainerKind.PST and gate.gate is GateType.OPEN:
+        return Status.TRIVIAL
     return _RECOVERY_TO_STATUS.get(gate.recovery, Status.INFO)
 
 
-def gate_scheme_tag(gate: Gate) -> str:
-    """Map a gate to its CLI output scheme tag (e.g., 'agile-sha512', 'sheets', 'signed')."""
+def gate_scheme_tag(gate: Gate, container: ContainerKind | None = None, product: Product | None = None) -> str:
+    """Map a gate to its CLI output scheme tag (e.g., 'agile-sha512', 'sheets', 'signed').
+
+    ``container`` and ``product`` name what the gate was found in. They are needed
+    for gates that carry no hash scheme of their own: an Access database password,
+    a workgroup account password, the PST advisory password, XOR obfuscation, and
+    a modify password stored in the clear.
+    """
     # Non-password gates have fixed scheme names.
     if gate.gate in _GATE_TO_SCHEME:
         return _GATE_TO_SCHEME[gate.gate]
     # Hash-based gates use the HashScheme mapping.
     if gate.scheme is not None and gate.scheme in _SCHEME_TO_TAG:
         return _SCHEME_TO_TAG[gate.scheme]
+    if gate.gate is GateType.MODIFY:
+        return _modify_tag(gate, product)
     # Protection gates without a specific hash scheme use the gate type name.
     if gate.gate in _GATE_SCHEME_NAMES:
         return _GATE_SCHEME_NAMES[gate.gate]
     # Encrypted OPEN gates with no mapped scheme (non-standard agile tuples, GAPs)
     # must not fall through to "open" — that reads as "no protection."
-    if gate.gate is GateType.OPEN and gate.recovery in (RecoveryClass.CRACK, RecoveryClass.DECRYPT, RecoveryClass.KEYSPACE):
-        return "gap"
+    if gate.gate is GateType.OPEN:
+        return _open_tag(gate, container, product)
     # Fallback: the gate type value itself.
     return gate.gate.value
+
+
+def _modify_tag(gate: Gate, product: Product | None) -> str:
+    """Tag for a modify / write-reservation password."""
+    if gate.recovery is RecoveryClass.READ and product in _CLEARTEXT_MODIFY_TAGS:
+        return _CLEARTEXT_MODIFY_TAGS[product]
+    if product is Product.POWERPOINT:
+        return _POWERPOINT_MODIFY_TAG
+    return _GATE_SCHEME_NAMES[GateType.MODIFY]
+
+
+def _open_tag(gate: Gate, container: ContainerKind | None, product: Product | None) -> str:
+    """Tag for an open-password gate that has no hash scheme."""
+    if gate.recovery in (RecoveryClass.CRACK, RecoveryClass.DECRYPT, RecoveryClass.KEYSPACE):
+        return "gap"
+    if product is Product.PROJECT:
+        return _PROJECT_OPEN_TAG
+    if container in _OPEN_TAG_BY_CONTAINER:
+        return _OPEN_TAG_BY_CONTAINER[container]
+    # Without a container there is nothing better to say than the gate type; the
+    # bare word "open" as a tag on its own means "no protection", so qualify it.
+    return "open-password"
