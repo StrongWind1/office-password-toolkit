@@ -191,7 +191,7 @@ The complete hierarchy of encryption-related elements in `META-INF/manifest.xml`
 |---|---|---|---|
 | `manifest:full-path` | string | Relative path of the member in the ZIP (e.g. `"content.xml"`, `"styles.xml"`, `"/"` for root) | OASIS ODF 1.1 Part 2 §17.7.3; [MS-OODF] §2.1.988 |
 | `manifest:media-type` | string | MIME type (e.g. `"text/xml"`, `"application/vnd.oasis.opendocument.text"`) | OASIS ODF 1.1 Part 2 §17.7.3 |
-| `manifest:size` | integer | Uncompressed size in bytes of the member before encryption (used to truncate padding after decryption) | OASIS ODF 1.2 Part 3 §3.4 |
+| `manifest:size` | integer | Size in bytes of the uncompressed, unencrypted member. Required for an encrypted member. It does not describe cipher padding, which is removed before decompression. | OASIS ODF 1.3 Part 2 §4.16.13 |
 | `manifest:preferred-view-mode` | string | `"edit"`, `"presentation-slide-show"`, `"read-only"` (ODF 1.4) | OASIS ODF 1.4 Part 2 §4.16.11; [MS-OODF14] §2.1.1343 |
 
 #### `<manifest:encryption-data>` (child of `<manifest:file-entry>` for encrypted members)
@@ -444,7 +444,7 @@ What code needs to extract for each gate — field names, types, locations, and 
   - From `<manifest:key-derivation>`: `manifest:key-derivation-name` (URI/string), `manifest:salt` (base64), `manifest:iteration-count` (integer), `manifest:key-size` (integer)
   - From `<manifest:start-key-generation>` (ODF 1.2+): `manifest:start-key-generation-name` (URI), `manifest:key-size` (integer)
   - From `<manifest:key-derivation>` (ODF 1.3+ Argon2id only): `manifest:argon2-iterations` (integer), `manifest:argon2-memory` (integer), `manifest:argon2-parallelism` (integer)
-  - From `<manifest:file-entry>`: `manifest:full-path` (string, identifies which ZIP member), `manifest:size` (integer, uncompressed plaintext size for padding removal)
+  - From `<manifest:file-entry>`: `manifest:full-path` (string, identifies which ZIP member), `manifest:size` (integer, size of the uncompressed plaintext, a check on the decrypted and decompressed result)
 - **Profile identification:** determined by `manifest:algorithm-name` and `manifest:key-derivation-name` per the detection flowchart above
 
 #### 🔴 PGP-Encrypted Document Open — ODF 1.4
@@ -636,7 +636,11 @@ ODF encryption operates at the individual member level within the ZIP archive. E
 2. The names and sizes of all members are visible in the ZIP directory.
 3. The manifest reveals which encryption profile (Blowfish-CFB, AES-256-CBC, or AES-256-GCM) is in use, along with all KDF parameters (iteration count, salt, key size).
 4. Each member is encrypted independently with its own initialization vector (stored in the manifest as `manifest:initialisation-vector`).
-5. The `manifest:size` attribute on the `<manifest:file-entry>` stores the original uncompressed plaintext size, allowing removal of any cipher-mode padding after decryption and decompression.
+5. The `manifest:size` attribute on the `<manifest:file-entry>` stores the size of the uncompressed, unencrypted member (ODF 1.3 Part 2 §4.16.13). It says nothing about cipher padding: AES-CBC members carry W3C block padding, whose length (1 to 16) is the last byte of the last block, and that padding is removed from the decrypted bytes before they are decompressed.
+
+#### Whole-package encryption (`encrypted-package`)
+
+LibreOffice 24.2 and later can encrypt the package as a whole instead of member by member, and does so by default for the extended ODF 1.4 format. The outer ZIP then holds only `mimetype`, `META-INF/manifest.xml` and one encrypted member named `encrypted-package`; the manifest carries a single `<manifest:encryption-data>` block for that member, whose `manifest:media-type` is the document type. Decrypting and inflating `encrypted-package` yields a complete inner ODF package (its own `mimetype`, `content.xml`, `styles.xml`, `settings.xml` and manifest), and that inner package is the document. Anything inside it, including sheet, section and structure protection, is invisible until it is decrypted. This form, Argon2id key derivation and AES-GCM are LibreOffice extensions: none of them appears in ODF 1.3 or ODF 1.4 Part 2.
 
 #### Password encoding: UTF-8
 
@@ -648,7 +652,7 @@ In both ODF 1.1 and ODF 1.2, the PBKDF2 variant is PBKDF2-HMAC-SHA1 (the HMAC ha
 
 #### Argon2id usage in ODF 1.3+
 
-ODF 1.3 introduced Argon2id as the KDF, replacing PBKDF2. The three Argon2id parameters are stored in `<manifest:key-derivation>` as `manifest:argon2-iterations` (time cost), `manifest:argon2-memory` (memory cost in KiB), and `manifest:argon2-parallelism` (number of lanes). Typical LibreOffice defaults as of version 24.x are iterations=3, memory=65536 (64 MiB), parallelism=4. The input to Argon2id is the start key (SHA-256 of the UTF-8 password), the salt, and the three parameters. The output length is `manifest:key-size` bytes (32 for AES-256).
+LibreOffice 24.2 introduced Argon2id as a key derivation, as an extension to the published format. The three Argon2id parameters are stored on `<manifest:key-derivation>` as `argon2-iterations` (time cost), `argon2-memory` (memory cost in KiB) and `argon2-lanes` (number of lanes); LibreOffice writes them in its `loext:` namespace and also reads them in the `manifest:` namespace. The key derivation name it writes is `urn:org:documentfoundation:names:experimental:office:manifest:argon2id`. LibreOffice refuses a manifest in which any of the three is missing or not positive, so there are no defaults to fall back on. Typical values as of version 24.x are iterations=3, memory=65536 (64 MiB), lanes=4. The input to Argon2id is the start key (SHA-256 of the UTF-8 password), the salt, and the three parameters. The output length is `manifest:key-size` bytes (32 for AES-256).
 
 #### Checksum verification process
 
@@ -656,15 +660,21 @@ For ODF 1.1 and ODF 1.2 (non-GCM modes), the decryption verification process is:
 
 1. Derive the encryption key from the password using the start-key hash and KDF.
 2. Decrypt the member using the derived key and IV.
-3. Decompress the decrypted data (DEFLATE).
-4. Compute the hash of the first min(1024, `manifest:size`) bytes of the decompressed plaintext using the algorithm from `manifest:checksum-type` (SHA-1 for `SHA1/1K`, SHA-256 for `sha256-1k`).
-5. Compare against `manifest:checksum` (base64-decoded). If equal, the password is correct.
+3. For AES-CBC, remove the W3C padding (the last byte gives its length). Blowfish CFB has none.
+4. Compute the hash of the first 1024 bytes of the result, which is still DEFLATE-compressed, using the algorithm from `manifest:checksum-type` (SHA-1 for `SHA1/1K`, SHA-256 for `sha256-1k`). The specification defines the checksum over "the compressed unencrypted file" (ODF 1.3 Part 2 §4.16.3). A member that compresses to fewer than 1024 bytes is hashed whole.
+5. Compare against `manifest:checksum` (base64-decoded). If equal, the password is correct. Only then decompress.
+
+The padding step decides which members hashcat can crack. Modes 18400 and 18600 hash every decrypted byte of the ciphertext they are given. That matches the checksum for a Blowfish member of any length and for an AES-CBC member of at least 1040 stored bytes, whose first 1024 decrypted bytes are all data. A shorter AES-CBC member decrypts to data plus padding, so its line never matches in hashcat even with the right password; the toolkit emits such a member without a hashcat mode and verifies it itself.
+
+When `manifest:key-size` is absent, the derived key length is the cipher's own (32 bytes for AES-256) or, for a cipher that does not fix one, the specification default of 16 (§4.16.7); on `<manifest:start-key-generation>` the default is 20. An absent `<manifest:start-key-generation>` element means SHA-1.
 
 For ODF 1.3+ with AES-256-GCM, the GCM authentication tag (appended to the ciphertext per the GCM specification) serves as both the integrity check and the password verification. If GCM decryption succeeds (tag verifies), the password is correct. If the tag does not verify, the password is wrong or the data is corrupt.
 
-#### No modify / write-reservation password
+#### Password to modify (`ModifyPasswordInfo`)
 
-Unlike Microsoft Office formats, ODF has no separate "password to modify" or write-reservation mechanism at the document level. There is only the document-open encryption password (which gates all access) and the body-protection flags (which are application-enforced, not encryption). There is no cleartext password stored anywhere in the file.
+The ODF specification defines no "password to modify", but LibreOffice implements one and stores it in `settings.xml` as a `<config:config-item-set config:name="ModifyPasswordInfo">` with four items: `algorithm-name`, `salt`, `iteration-count` and `hash`. A document that carries it opens read-only until the password is entered. For `algorithm-name` `PBKDF2` the hash is PBKDF2-HMAC-SHA1 over the UTF-8 password with the stored salt and iteration count (LibreOffice writes a 16-byte salt, 100000 iterations and a 16-byte result), which is hashcat mode 12000 as `sha1:<iterations>:<base64 salt>:<base64 hash>`. LibreOffice also accepts a record with any other algorithm name, which it checks as the OOXML write-protection hash (`H(salt || UTF-16LE password)` iterated with an appended 32-bit counter), with `salt` and `hash` stored as Base64 strings; in its SHA-512, 100000-iteration, 16-byte-salt shape that is hashcat mode 25300. The record is a verifier, not encryption: the document is plaintext and deleting the item set removes the gate. The separate `LoadReadonly` setting is only a recommendation to open read-only and has no password.
+
+There is no cleartext password stored anywhere in the file.
 
 #### No VBA project lock
 
@@ -700,6 +710,8 @@ The `table:protection-key-digest-algorithm` and `text:protection-key-digest-algo
 | `"http://www.w3.org/2000/09/xmldsig#sha256"` | SHA-256 | 32 bytes (44 chars base64) | OASIS ODF Part 3 §19.702, §19.857 |
 
 When the digest algorithm attribute is absent, the protection key (if present) is assumed to be a SHA-1 digest for backward compatibility with ODF 1.1. The protection-key is a digest of the password, not the password itself. To verify: hash the candidate password with the named algorithm and compare against the base64-decoded `table:protection-key` / `text:protection-key` value.
+
+The digest is unsalted and the file does not record how the password was encoded before hashing. LibreOffice hashes the UTF-16LE password when it writes a SHA-1 key (hashcat mode 170 on the hex digest) and the UTF-8 password when it writes a SHA-256 key (mode 1400). When it checks a SHA-1 key it accepts the digest of either the UTF-16LE or the UTF-8 password (mode 100), and for a section key also UTF-16BE; a SHA-256 key is accepted only for UTF-8. Both SHA-1 encodings occur in practice under the same attribute value, so a SHA-1 key cannot be assigned a single hashcat mode from the file alone: `opt advanced extract` emits it as `$odf-protect$*sha1*digest*0**<hex digest>` without a mode, and the hex digest can be tried under 170 and 100. A SHA-256 key is emitted as the bare hex digest with mode 1400. LibreOffice computes the UTF-16 SHA-1 with a legacy routine that differs from SHA-1 for inputs of 52 to 55 bytes modulo 64, so a key it wrote for a password of 26 or 27 characters does not match in hashcat.
 
 #### Encryption profile evolution summary
 

@@ -41,19 +41,6 @@ def _password() -> str:
     return data["encrypted/testODTEncrypted.odt"]
 
 
-def _build_odf(path: Path, mimetype: str, content: str) -> None:
-    """Write a minimal *unencrypted* ODF package (mimetype first + stored)."""
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        zi = zipfile.ZipInfo("mimetype")
-        zi.compress_type = zipfile.ZIP_STORED
-        z.writestr(zi, mimetype)
-        z.writestr("content.xml", content)
-        z.writestr(
-            "META-INF/manifest.xml",
-            f'<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="{mimetype}"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>',
-        )
-
-
 def test_is_encrypted():
     assert OdfHandler().is_encrypted(ODT) is True
 
@@ -105,26 +92,24 @@ def test_bypass_leaves_encrypted_input_valid(tmp_path):
     assert OdfHandler().is_encrypted(out) is True
 
 
-def test_sheet_protection_gate_and_bypass(tmp_path):
-    ods = tmp_path / "sheet.ods"
-    content = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<office:document-content xmlns:office="urn:o" xmlns:table="urn:t">'
-        "<office:body><office:spreadsheet>"
-        '<table:table table:name="S1" table:protected="true" table:protection-key="abc==" '
-        'table:protection-key-digest-algorithm="http://www.w3.org/2000/09/xmldsig#sha256">'
-        "</table:table></office:spreadsheet></office:body></office:document-content>"
-    )
-    _build_odf(ods, "application/vnd.oasis.opendocument.spreadsheet", content)
+# The three tests below run on LibreOffice-written corpus files. Protected
+# elements are recognised by namespace, so a hand-built body has to use the real
+# OpenDocument namespaces to mean anything; the real files do.
+PROTECTED = CORPUS.parent / "protected"
+SHEET_PROTECTED = PROTECTED / "ods-table-protected-lo.ods"
+SECTION_PROTECTED = PROTECTED / "odt-section-protected-lo.odt"
+PLAIN = CORPUS.parent / "lab" / "lo_Documents_plain.odt"
 
+
+def test_sheet_protection_gate_and_bypass(tmp_path):
     handler = OdfHandler()
-    assert handler.is_encrypted(ods) is False
-    gates = handler.gates(ods)
+    assert handler.is_encrypted(SHEET_PROTECTED) is False
+    gates = handler.gates(SHEET_PROTECTED)
     assert [g.gate for g in gates] == [GateType.PROTECT_SHEET]
     assert gates[0].recovery is RecoveryClass.STRIP
 
     out = tmp_path / "sheet_bypass.ods"
-    handler.bypass(ods, out)
+    handler.bypass(SHEET_PROTECTED, out)
     with zipfile.ZipFile(out) as z:
         text = z.read("content.xml").decode()
     assert 'table:protected="false"' in text
@@ -133,17 +118,13 @@ def test_sheet_protection_gate_and_bypass(tmp_path):
 
 
 def test_section_protection_gate_and_bypass(tmp_path):
-    odt = tmp_path / "section.odt"
-    content = '<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:o" xmlns:text="urn:tx"><office:body><office:text><text:section text:name="Sec1" text:protected="true" text:protection-key="zz=="><text:p>hi</text:p></text:section></office:text></office:body></office:document-content>'
-    _build_odf(odt, "application/vnd.oasis.opendocument.text", content)
-
     handler = OdfHandler()
-    gates = handler.gates(odt)
+    gates = handler.gates(SECTION_PROTECTED)
     assert [g.gate for g in gates] == [GateType.SECTION]
     assert gates[0].recovery is RecoveryClass.STRIP
 
     out = tmp_path / "section_bypass.odt"
-    handler.bypass(odt, out)
+    handler.bypass(SECTION_PROTECTED, out)
     with zipfile.ZipFile(out) as z:
         text = z.read("content.xml").decode()
     assert 'text:protected="false"' in text
@@ -151,13 +132,11 @@ def test_section_protection_gate_and_bypass(tmp_path):
     assert handler.gates(out) == []
 
 
-def test_unencrypted_plain_file_has_no_gates(tmp_path):
-    odt = tmp_path / "plain.odt"
-    _build_odf(odt, "application/vnd.oasis.opendocument.text", '<?xml version="1.0"?><office:document-content xmlns:office="urn:o"/>')
+def test_unencrypted_plain_file_has_no_gates():
     handler = OdfHandler()
-    assert handler.is_encrypted(odt) is False
-    assert handler.gates(odt) == []
-    assert handler.extract(odt) == []
+    assert handler.is_encrypted(PLAIN) is False
+    assert handler.gates(PLAIN) == []
+    assert handler.extract(PLAIN) == []
 
 
 # --- ODF 1.3 "Wholesome Encryption" (synthetic; no real LibreOffice sample) ---
@@ -190,7 +169,8 @@ def _build_odf13(path: Path, password: str, plaintext: bytes) -> None:
         f'<?xml version="1.0" encoding="UTF-8"?>'
         f'<manifest:manifest xmlns:manifest="{_NS}" xmlns:loext="{_LOEXT}">'
         f'<manifest:file-entry manifest:full-path="/" manifest:media-type="{mimetype}"/>'
-        f'<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml" manifest:size="{len(compressed)}">'
+        # manifest:size is the size of the uncompressed, unencrypted file (ODF 1.3 Part 2 Section 4.16.13).
+        f'<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml" manifest:size="{len(plaintext)}">'
         f"<manifest:encryption-data>"
         f'<manifest:algorithm manifest:algorithm-name="{_GCM_URI}" manifest:initialisation-vector="{b64_iv}"/>'
         f'<manifest:key-derivation manifest:key-derivation-name="{_ARGON2_URN}" manifest:key-size="32" manifest:salt="{b64_salt}" loext:argon2-iterations="{t_cost}" loext:argon2-memory="{memory_kib}" loext:argon2-lanes="{lanes}"/>'

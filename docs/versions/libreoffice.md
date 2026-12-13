@@ -82,10 +82,16 @@ ODF body protection is a flag, not encryption — the document body is plaintext
 
 | Gate | Where | Recovery | Verifier | Note |
 |---|---|---|---|---|
-| Sheet protection | `content.xml` `<table:table table:protected="true">` | `STRIP` | flag + optional digest | Body is plaintext; delete the attribute |
-| Section protection | `content.xml` `<text:section text:protected="true">` | `STRIP` | flag + optional digest | Body is plaintext; delete the attribute |
+| Sheet protection | `content.xml` `<table:table table:protected="true">`, one gate per sheet | `STRIP` | flag + optional digest | Body is plaintext; clear the flag and delete the key |
+| Workbook structure | `content.xml` `<office:spreadsheet table:structure-protected="true">` | `STRIP` | flag + optional digest | Body is plaintext; clear the flag and delete the key |
+| Section protection | `content.xml` or `styles.xml` `<text:section text:protected="true">`, one gate per section | `STRIP` | flag + optional digest | Body is plaintext; clear the flag and delete the key |
+| Password to modify | `settings.xml` `<config:config-item-set config:name="ModifyPasswordInfo">` | `STRIP` | PBKDF2-HMAC-SHA1 (hashcat 12000) | Document is plaintext; delete the record |
 
-There is no VBA project lock, no modify password, no digital signature gate, and no IRM in ODF files. The encryption is the only real gate.
+The same protections inside an embedded object (`Object N/content.xml`) are reported as well. A table of contents or other index carries `text:protected="true"` by default; that is not a password gate and is left alone.
+
+Each digest is an unsalted hash of the password. A SHA-256 key is the hash of the UTF-8 password (hashcat 1400). For a SHA-1 key the file does not say whether the password was hashed as UTF-16LE, which is what LibreOffice writes (hashcat 170), or as UTF-8 (hashcat 100), so the toolkit emits it without a mode.
+
+There is no VBA project lock and no IRM in ODF files. Of these gates only the encryption needs the password; the others can be stripped.
 
 ## Recovery summary
 
