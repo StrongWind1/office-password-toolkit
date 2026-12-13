@@ -42,9 +42,9 @@ flowchart TD
   REV --> REV6["RevisionManifestStart6FND (0x01E)\nor RevisionManifestStart7FND (0x01F)"]
   REV6 --> ODCS{"odcsDefault?"}
   ODCS -->|"0x0000"| PLAIN["No encryption\nSection is plaintext"]
-  ODCS -->|"0x0002"| ENC_CHECK["Encrypted.\nRead 2nd FileNode in manifest:\nFileNodeID == 0x07C?\nObjectDataEncryptionKeyV2FNDX"]
-  ENC_CHECK --> BLOB["Follow FileNodeChunkReference\nto encryption blob\nStrip 8-byte header sentinel\nStrip 8-byte footer sentinel\nRemaining bytes = EncryptionInfo"]
-  BLOB --> VER{"vMajor / vMinor\n(first 4 bytes of\nEncryption Data)"}
+  ODCS -->|"0x0002"| ENC_CHECK["Encrypted.\nFind FileNodeID 0x07C\n(ObjectDataEncryptionKeyV2FNDX)\nin this manifest or, if absent,\nin the one named by ridDependent"]
+  ENC_CHECK --> BLOB["Follow FileNodeChunkReference\nto encryption blob\nCheck 8-byte header sentinel\nRead 16-byte preamble:\noffset + size of EncryptionInfo\nCheck footer sentinel after the data"]
+  BLOB --> VER{"vMajor / vMinor\n(first 4 bytes of\nEncryptionInfo)"}
   VER -->|"0x0004 / 0x0004"| AGILE["🔴 ECMA-376 Agile\nXML-described\nSHA-512 + AES-256"]
   VER -->|"vMajor 2-4 / 0x0002\nfAES=1"| STANDARD["🔴 ECMA-376 Standard\nAES-ECB + SHA-1 x 50000"]
   VER -->|"vMajor 2-4 / 0x0002\nfAES=0, AlgID=0x6801"| RC4C["🔴 RC4 CryptoAPI\nSHA-1, no iteration"]
@@ -100,9 +100,9 @@ flowchart LR
 
 | Gate | Location in file | Algorithm / mechanism | Spec reference |
 |---|---|---|---|
-| 🔴 Section-open password — ECMA-376 Agile | `ObjectDataEncryptionKeyV2FNDX` FileNode (FileNodeID = 0x07C, BaseType = 1) within the revision manifest of a `.one` revision store. The `odcsDefault` field in the preceding `RevisionManifestStart6FND` (0x01E) or `RevisionManifestStart7FND` (0x01F) MUST be 0x0002. The `FileNodeChunkReference` in the FileNode's `fnd` field points to a blob containing: an 8-byte header sentinel (`0xFB6BA385DAD1A067`), a variable-length `Encryption Data` payload, and an 8-byte footer sentinel (`0x2649294F8E198B3C`). The `Encryption Data` interior begins with `EncryptionVersionInfo` (vMajor=0x0004, vMinor=0x0004), followed by a 4-byte Reserved field (0x00000040), followed by a UTF-8 XML descriptor. The XML carries `<keyData>` (cipherAlgorithm, hashAlgorithm, keyBits, saltValue, blockSize), `<dataIntegrity>` (HMAC for corruption detection), and `<keyEncryptors>` with one `<p:encryptedKey>` per PasswordKeyEncryptor (spinCount, saltValue, encryptedVerifierHashInput, encryptedVerifierHashValue, encryptedKeyValue). A `RootObjectReference3FND` (0x05A) with `rootRole == 0x00000003` ("Encryption Key root") MUST also be present in the revision manifest. | ECMA-376 Agile Encryption: key derivation via H0 = H(salt + password) iterated spinCount times ([MS-OFFCRYPTO] section 2.3.4.11); Hfinal = H(Hn + blockKey). IV generation per section 2.3.4.12. Cipher and hash negotiated in XML (default: AES-256-CBC + SHA-512). DataIntegrity HMAC validates the entire encrypted payload. See [ecma376-agile](../algorithms/password/ecma376-agile.md). | [MS-ONESTORE] section 2.1.9, section 2.5.7, section 2.5.19, section 2.7.4; [MS-OFFCRYPTO] section 2.3.4.10–2.3.4.15 |
-| 🔴 Section-open password — ECMA-376 Standard | Same `ObjectDataEncryptionKeyV2FNDX` structure and blob layout. The `Encryption Data` interior begins with `EncryptionVersionInfo` where vMajor is in {0x0002, 0x0003, 0x0004} and vMinor = 0x0002. The `EncryptionHeader` that follows has `Flags.fCryptoAPI = 1` and `Flags.fAES = 1`, and `AlgID` is one of {0x0000660E (AES-128), 0x0000660F (AES-192), 0x00006610 (AES-256)}. `AlgIDHash = 0x00008004` (SHA-1). The `EncryptionVerifier` contains `SaltSize`, `Salt` (16 bytes), `EncryptedVerifier` (16 bytes), `VerifierHashSize`, and `EncryptedVerifierHash` (32 bytes). | ECMA-376 Standard Encryption: H0 = SHA-1(salt + password), 50,000 iterations Hn = SHA-1(iterator + Hn-1), then SHA-1(Hn + blockKey), followed by X1/X2 HMAC-like derivation ([MS-OFFCRYPTO] section 2.3.4.7). Encryption uses AES-ECB. Verification via SHA-1 of decrypted verifier ([MS-OFFCRYPTO] section 2.3.4.9). See [ecma376-standard](../algorithms/password/ecma376-standard.md). | [MS-ONESTORE] section 2.5.19; [MS-OFFCRYPTO] section 2.3.4.5–2.3.4.9 |
-| 🔴 Section-open password — RC4 CryptoAPI | Same `ObjectDataEncryptionKeyV2FNDX` structure and blob layout. The `Encryption Data` interior begins with `EncryptionVersionInfo` where vMajor is in {0x0002, 0x0003, 0x0004} and vMinor = 0x0002. The `EncryptionHeader` has `Flags.fCryptoAPI = 1` and `Flags.fAES = 0`, and `AlgID = 0x00006801` (RC4). `AlgIDHash = 0x00008004` (SHA-1). `KeySize` ranges from 40 to 128 bits. The `EncryptionVerifier` contains `SaltSize`, `Salt` (16 bytes), `EncryptedVerifier` (16 bytes), `VerifierHashSize`, and `EncryptedVerifierHash` (20 bytes). | RC4 CryptoAPI Encryption: H0 = SHA-1(salt + password), Hfinal = SHA-1(H0 + blockNumber), no iteration ([MS-OFFCRYPTO] section 2.3.5.2). Verification via SHA-1 of decrypted verifier. See [rc4-cryptoapi-sha1](../algorithms/password/rc4-cryptoapi-sha1.md). | [MS-ONESTORE] section 2.5.19; [MS-OFFCRYPTO] section 2.3.5.1–2.3.5.4 |
+| 🔴 Section-open password — ECMA-376 Agile | `ObjectDataEncryptionKeyV2FNDX` FileNode (FileNodeID = 0x07C, BaseType = 1) within the revision manifest of a `.one` revision store. The `odcsDefault` field in the preceding `RevisionManifestStart6FND` (0x01E) or `RevisionManifestStart7FND` (0x01F) MUST be 0x0002. The `FileNodeChunkReference` in the FileNode's `fnd` field points to a blob containing: an 8-byte header sentinel (`0xFB6BA385DAD1A067`), a variable-length `Encryption Data` payload, and an 8-byte footer sentinel (`0x2649294F8E198B3C`). The `Encryption Data` starts with a 16-byte preamble that gives the offset and size of the `EncryptionInfo` within it (see the blob layout below). The `EncryptionInfo` begins with `EncryptionVersionInfo` (vMajor=0x0004, vMinor=0x0004), followed by a 4-byte Reserved field (0x00000040), followed by a UTF-8 XML descriptor. The XML carries `<keyData>` (cipherAlgorithm, hashAlgorithm, keyBits, saltValue, blockSize), `<dataIntegrity>` (HMAC for corruption detection), and `<keyEncryptors>` with one `<p:encryptedKey>` per PasswordKeyEncryptor (spinCount, saltValue, encryptedVerifierHashInput, encryptedVerifierHashValue, encryptedKeyValue). A `RootObjectReference3FND` (0x05A) with `rootRole == 0x00000003` ("Encryption Key root") MUST also be present in the revision manifest. | ECMA-376 Agile Encryption: key derivation via H0 = H(salt + password) iterated spinCount times ([MS-OFFCRYPTO] section 2.3.4.11); Hfinal = H(Hn + blockKey). IV generation per section 2.3.4.12. Cipher and hash negotiated in XML (default: AES-256-CBC + SHA-512). DataIntegrity HMAC validates the entire encrypted payload. See [ecma376-agile](../algorithms/password/ecma376-agile.md). | [MS-ONESTORE] section 2.1.9, section 2.5.7, section 2.5.19, section 2.7.4; [MS-OFFCRYPTO] section 2.3.4.10–2.3.4.15 |
+| 🔴 Section-open password — ECMA-376 Standard | Same `ObjectDataEncryptionKeyV2FNDX` structure and blob layout. The `EncryptionInfo` inside the `Encryption Data` begins with `EncryptionVersionInfo` where vMajor is in {0x0002, 0x0003, 0x0004} and vMinor = 0x0002. The `EncryptionHeader` that follows has `Flags.fCryptoAPI = 1` and `Flags.fAES = 1`, and `AlgID` is one of {0x0000660E (AES-128), 0x0000660F (AES-192), 0x00006610 (AES-256)}. `AlgIDHash = 0x00008004` (SHA-1). The `EncryptionVerifier` contains `SaltSize`, `Salt` (16 bytes), `EncryptedVerifier` (16 bytes), `VerifierHashSize`, and `EncryptedVerifierHash` (32 bytes). | ECMA-376 Standard Encryption: H0 = SHA-1(salt + password), 50,000 iterations Hn = SHA-1(iterator + Hn-1), then SHA-1(Hn + blockKey), followed by X1/X2 HMAC-like derivation ([MS-OFFCRYPTO] section 2.3.4.7). Encryption uses AES-ECB. Verification via SHA-1 of decrypted verifier ([MS-OFFCRYPTO] section 2.3.4.9). See [ecma376-standard](../algorithms/password/ecma376-standard.md). | [MS-ONESTORE] section 2.5.19; [MS-OFFCRYPTO] section 2.3.4.5–2.3.4.9 |
+| 🔴 Section-open password — RC4 CryptoAPI | Same `ObjectDataEncryptionKeyV2FNDX` structure and blob layout. The `EncryptionInfo` inside the `Encryption Data` begins with `EncryptionVersionInfo` where vMajor is in {0x0002, 0x0003, 0x0004} and vMinor = 0x0002. The `EncryptionHeader` has `Flags.fCryptoAPI = 1` and `Flags.fAES = 0`, and `AlgID = 0x00006801` (RC4). `AlgIDHash = 0x00008004` (SHA-1). `KeySize` ranges from 40 to 128 bits. The `EncryptionVerifier` contains `SaltSize`, `Salt` (16 bytes), `EncryptedVerifier` (16 bytes), `VerifierHashSize`, and `EncryptedVerifierHash` (20 bytes). | RC4 CryptoAPI Encryption: H0 = SHA-1(salt + password), Hfinal = SHA-1(H0 + blockNumber), no iteration ([MS-OFFCRYPTO] section 2.3.5.2). Verification via SHA-1 of decrypted verifier. See [rc4-cryptoapi-sha1](../algorithms/password/rc4-cryptoapi-sha1.md). | [MS-ONESTORE] section 2.5.19; [MS-OFFCRYPTO] section 2.3.5.1–2.3.5.4 |
 
 ### Extraction Targets
 
@@ -111,16 +111,17 @@ What code needs to extract for the single gate — field names, types, locations
 #### 🔴 Section-Open Password
 
 - **Location:** `.one` revision store file. Walk the FileNode graph from `Header.fcrFileNodeListRoot` through the `ObjectSpaceManifestList` to the `RevisionManifestList`, then inspect each revision manifest.
-- **Gate active when:** `RevisionManifestStart6FND.odcsDefault == 0x0002` (or `RevisionManifestStart7FND.base.odcsDefault == 0x0002`) AND the second FileNode in the revision manifest has `FileNodeID == 0x07C`.
+- **Gate active when:** a current revision of any object space has `RevisionManifestStart6FND.odcsDefault == 0x0002` (or `RevisionManifestStart7FND.base.odcsDefault == 0x0002`). A revision is current when a (context, revision role) label still points at it: each start node and each `RevisionRoleDeclarationFND` (0x05C) / `RevisionRoleAndContextDeclarationFND` (0x05D) assigns a label, and a later assignment for the same pair replaces an earlier one ([MS-ONESTORE] section 2.1.11). Revisions that no label points at are history and say nothing about the section's present state. Only FileNodes inside each list's committed length count (see the transaction log step below).
+- **Where the key node is:** [MS-ONESTORE] section 2.1.9 puts `FileNodeID == 0x07C` second in an encrypted revision manifest. Real OneNote 2016 sections also contain encrypted revision manifests without it: a manifest whose `ridDependent` names an earlier revision of the same object space shares that revision's key data.
 - **Confirming indicator:** A `RootObjectReference3FND` (0x05A) with `rootRole == 0x00000003` is present in the revision manifest.
 - **Extract from FileNode 0x07C:**
   - `FileNodeChunkReference.stp` — file offset to the encryption blob (size/format per `StpFormat` in the FileNode header)
   - `FileNodeChunkReference.cb` — total size of the encryption blob (size/format per `CbFormat` in the FileNode header)
 - **Extract from the encryption blob:**
   - Header sentinel (8 bytes) — MUST be `0xFB6BA385DAD1A067`; verify to confirm correct blob
-  - Footer sentinel (8 bytes) — MUST be `0x2649294F8E198B3C`; verify to confirm correct blob
-  - `Encryption Data` — everything between the sentinels; length = `cb - 16` bytes
-- **Extract from Encryption Data (EncryptionInfo):**
+  - `Encryption Data` — starts right after the header sentinel with a 16-byte preamble of four u32 LE values: a type (3 in every observed file), the length of the encryption data including the preamble, the offset of the `EncryptionInfo` within the encryption data (16 in every observed file), and its size
+  - Footer sentinel (8 bytes) — MUST be `0x2649294F8E198B3C`; it follows the encryption data directly, at offset `8 + length`. The chunk is padded to a multiple of 8 bytes after it, so the footer is usually not the chunk's last 8 bytes
+- **Extract from the EncryptionInfo (at the preamble's offset, for the preamble's size):**
   - `vMajor` (u16 LE at offset 0) — encryption version major
   - `vMinor` (u16 LE at offset 2) — encryption version minor
   - **If Agile (vMajor=0x0004, vMinor=0x0004):** skip 4 bytes (`Reserved`, MUST be 0x00000040), parse UTF-8 XML from byte 8 onward. Extract from `<p:encryptedKey>`: `spinCount`, `saltSize`, `blockSize`, `keyBits`, `hashSize`, `cipherAlgorithm`, `cipherChaining`, `hashAlgorithm`, `saltValue` (base64), `encryptedVerifierHashInput` (base64), `encryptedVerifierHashValue` (base64), `encryptedKeyValue` (base64)
@@ -268,8 +269,9 @@ The referenced blob has the following layout:
 | Offset | Size | Field | Value / Type |
 |---|---|---|---|
 | 0 | 8 | Header sentinel | `0xFB6BA385DAD1A067` (constant, u64 LE) |
-| 8 | `cb - 16` | Encryption Data | Variable-length array of bytes. Spec says "MUST be ignored" (see note below). Contains the `EncryptionInfo` structure per [MS-OFFCRYPTO] |
-| `cb - 8` | 8 | Footer sentinel | `0x2649294F8E198B3C` (constant, u64 LE) |
+| 8 | `length` | Encryption Data | Variable-length array of bytes. Spec says "MUST be ignored" (see note below). In files written by OneNote 2010 to 2016 it is a 16-byte preamble (u32 type = 3, u32 `length`, u32 offset of the `EncryptionInfo` = 16, u32 size of the `EncryptionInfo`) followed by the `EncryptionInfo` structure per [MS-OFFCRYPTO] |
+| `8 + length` | 8 | Footer sentinel | `0x2649294F8E198B3C` (constant, u64 LE) |
+| `16 + length` | 0 to 7 | Padding | Aligns the chunk to 8 bytes (`cb` is a multiple of 8). Undefined content |
 
 **Invariant:** If any revision manifest for an object space contains a FileNode with `FileNodeID == 0x07C`, then all other revision manifests for the same object space MUST also contain it, and all instances MUST point to structures with identical encryption data ([MS-ONESTORE] section 2.5.19).
 
@@ -277,7 +279,9 @@ The referenced blob has the following layout:
 
 The procedure to determine whether a `.one` section is encrypted and to extract the `EncryptionInfo` structure:
 
-1. **Read the Header** (bytes 0–1023). Verify `guidFileType` matches the `.one` GUID. Read `fcrFileNodeListRoot` (offset 172, `FileChunkReference64x32`: 8-byte `stp` + 4-byte `cb`).
+1. **Read the Header** (bytes 0–1023). Verify `guidFileType` matches the `.one` GUID. Read `fcrFileNodeListRoot` (offset 172, `FileChunkReference64x32`: 8-byte `stp` + 4-byte `cb`), `cTransactionsInLog` (offset 96) and `fcrTransactionLog` (offset 160).
+
+   **Read the transaction log first** ([MS-ONESTORE] section 2.3.3). Each fragment is an array of 8-byte entries (`srcID`, `TransactionEntrySwitch`) followed by a 12-byte reference to the next fragment. An entry with `srcID == 1` closes a transaction; any other entry says that file node list `srcID` now holds `TransactionEntrySwitch` FileNodes. Only the first `cTransactionsInLog` transactions are committed. Every file node list below is read up to its committed count and no further (`ChunkTerminatorFND` nodes are not counted): FileNodes past it belong to an interrupted write. Real files do contain such nodes.
 
 2. **Navigate to the root file node list.** Seek to `fcrFileNodeListRoot.stp`. Read the `FileNodeListFragment` structure. Parse its `FileNode` sequence, looking for `FileNodeID = 0x008` (`ObjectSpaceManifestListReferenceFND`) entries. Each entry's `ref` field (a `FileNodeChunkReference`) points to an object space manifest list.
 
@@ -287,17 +291,19 @@ The procedure to determine whether a `.one` section is encrypted and to extract 
 
 5. **Scan revision manifests.** Each revision manifest begins with `RevisionManifestStart6FND` (0x01E) or `RevisionManifestStart7FND` (0x01F). Read `odcsDefault`:
    - If `odcsDefault == 0x0000`: this revision is not encrypted.
-   - If `odcsDefault == 0x0002`: this revision is encrypted. The **next FileNode** (the second in the revision manifest sequence) MUST have `FileNodeID == 0x07C`.
+   - If `odcsDefault == 0x0002`: this revision is encrypted. Its key data is referenced by the `FileNodeID == 0x07C` node of this manifest or, when the manifest has none, of the revision its `ridDependent` names.
+
+   Track the labels while scanning: the section's state is that of the revisions the (context, role) labels point at when the list ends, not of every revision the list ever recorded.
 
 6. **Read the encryption blob.** From the `ObjectDataEncryptionKeyV2FNDX` FileNode, decode the `FileNodeChunkReference` using the `StpFormat` and `CbFormat` values from the FileNode header. Seek to `stp`, read `cb` bytes.
 
-7. **Strip sentinels.** Verify the first 8 bytes are `0xFB6BA385DAD1A067` and the last 8 bytes are `0x2649294F8E198B3C`. The bytes between them (positions 8 through `cb - 9`) are the `Encryption Data`.
+7. **Unframe the key data.** Verify the first 8 bytes are `0xFB6BA385DAD1A067`. Read the 16-byte preamble that follows (type, `length`, offset, size). Verify that the 8 bytes at `8 + length` are `0x2649294F8E198B3C`. The `EncryptionInfo` is the `size` bytes at `8 + offset`.
 
-8. **Parse EncryptionInfo.** Read `vMajor` (u16 LE) and `vMinor` (u16 LE) from the start of the `Encryption Data`. Dispatch by version words to the appropriate [MS-OFFCRYPTO] parsing logic (Agile, Standard, or RC4 CryptoAPI).
+8. **Parse EncryptionInfo.** Read `vMajor` (u16 LE) and `vMinor` (u16 LE) from the start of the `EncryptionInfo`. Dispatch by version words to the appropriate [MS-OFFCRYPTO] parsing logic (Agile, Standard, or RC4 CryptoAPI).
 
 ### Encryption Scheme Dispatch via Version Words
 
-The `Encryption Data` blob interior begins with a 4-byte `EncryptionVersionInfo` ([MS-OFFCRYPTO] section 2.1.4) whose `vMajor` and `vMinor` fields determine the encryption scheme:
+The `EncryptionInfo` inside the `Encryption Data` begins with a 4-byte `EncryptionVersionInfo` ([MS-OFFCRYPTO] section 2.1.4) whose `vMajor` and `vMinor` fields determine the encryption scheme:
 
 | `vMajor` | `vMinor` | Scheme | Algorithm details |
 |---|---|---|---|
@@ -347,7 +353,7 @@ The following protection mechanisms, present in other Office formats, have no an
 
 ### Password Encoding
 
-Per [MS-OFFCRYPTO], passwords are encoded as UTF-16LE arrays (no BOM, no trailing NUL in the hash input) and are limited to 255 Unicode code points ([MS-OFFCRYPTO] section 4.1.3.1, section 4.1.3.2). The `Encryption Data` within the `ObjectDataEncryptionKeyV2FNDX` blob has a length equal to `FileNodeChunkReference.cb` minus 16 bytes (8-byte header sentinel + 8-byte footer sentinel).
+Per [MS-OFFCRYPTO], passwords are encoded as UTF-16LE arrays (no BOM, no trailing NUL in the hash input) and are limited to 255 Unicode code points ([MS-OFFCRYPTO] section 4.1.3.1, section 4.1.3.2). The `Encryption Data` within the `ObjectDataEncryptionKeyV2FNDX` blob runs from the header sentinel to the footer sentinel; its length is stored in its own preamble, and up to 7 bytes of alignment padding follow the footer inside the referenced chunk.
 
 ### Security Considerations from the Specs
 
