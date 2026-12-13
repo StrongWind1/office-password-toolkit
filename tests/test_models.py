@@ -140,10 +140,11 @@ class TestGateSchemeTag:
         gate = Gate(gate=GateType.OPEN, recovery=RecoveryClass.CRACK)
         assert gate_scheme_tag(gate) == "gap"
 
-    def test_gate_scheme_tag_fallback_other(self) -> None:
-        """A non-OPEN gate with no scheme falls back to the gate type value."""
+    def test_gate_scheme_tag_open_gate_is_never_the_bare_word_open(self) -> None:
+        """An open-password gate with no scheme must not be tagged ``open``, which means "no protection"."""
         gate = Gate(gate=GateType.OPEN, recovery=RecoveryClass.BYPASS)
-        assert gate_scheme_tag(gate) == "open"
+        assert gate_scheme_tag(gate) == "open-password"
+        assert gate_scheme_tag(gate, ContainerKind.ACCESS) == "jet-password"
 
 
 # --- Recovery completeness ----------------------------------------------------

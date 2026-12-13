@@ -30,6 +30,7 @@ from office_password_toolkit.constants import (
     MAGIC_MSISAM,
     MAGIC_OLE_CFB,
     MAGIC_ONENOTE,
+    MAGIC_ONENOTE_TOC2,
     MAGIC_PST,
     MAGIC_ZIP,
 )
@@ -50,10 +51,25 @@ logger = logging.getLogger(__name__)
 # clears that comfortably even when the local header carries an extra field.
 _HEADER_READ: Final = 512
 
-# ODF ZIP packages begin with an uncompressed "mimetype" member; OOXML packages
-# carry "[Content_Types].xml". Both share the ZIP local-file-header magic, so the
-# member name distinguishes them.
+# ODF ZIP packages normally begin with an uncompressed "mimetype" member; OOXML
+# packages carry "[Content_Types].xml". Both share the ZIP local-file-header
+# magic. The marker below is only the header-level guess: the real decision is
+# made from the archive's directory (see ``_classify_zip``), because a package
+# whose members were rewritten in a different order is still the same package.
 _ODF_MARKER = b"mimetypeapplication/vnd.oasis.opendocument"
+
+# What identifies each ZIP-based package once the archive directory is readable.
+_OPC_CONTENT_TYPES: Final = "[content_types].xml"  # compared case-insensitively
+_ODF_MANIFEST: Final = "meta-inf/manifest.xml"
+_ODF_MIMETYPE_MEMBER: Final = "mimetype"
+_ODF_MANIFEST_NAMESPACES: Final = (
+    b"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0",  # ODF 1.0 and later
+    b"http://openoffice.org/2001/manifest",  # OpenOffice.org 1.x (.sxw/.sxc/.sxi)
+)
+_ODF_MIMETYPE_PREFIXES: Final = (b"application/vnd.oasis.opendocument", b"application/vnd.sun.xml.")
+# The two members read during classification are tiny in any real package; a
+# larger one is not read at all.
+_CLASSIFY_MEMBER_LIMIT: Final = 4 * 1024 * 1024
 
 # An encrypted OOXML package is wrapped back into an OLE/CFB container carrying
 # this stream (see [MS-OFFCRYPTO] Section 2.3.4). Its presence is the cheapest,
@@ -136,7 +152,7 @@ def classify_container(path: Path) -> ContainerKind:
         header = _read_header(path)
     except OSError:
         return ContainerKind.UNKNOWN
-    return _classify(header)
+    return _classify_path(path, header)
 
 
 def detect(path: Path) -> DetectResult:
@@ -151,7 +167,7 @@ def detect(path: Path) -> DetectResult:
     the reason in :attr:`~DetectResult.error`, and ``encrypted`` is then unknown.
     """
     header = _read_header(path)
-    container = _classify(header)
+    container = _classify_path(path, header)
     error: str | None = None
     try:
         encrypted = _is_encrypted(path, container)
@@ -183,7 +199,7 @@ def detect_product(path: Path, container: ContainerKind) -> Product:
     - **ODF_ZIP**: always :attr:`Product.OPENDOCUMENT`.
     - **ONENOTE**: always :attr:`Product.ONENOTE`.
     - **PST**: always :attr:`Product.OUTLOOK`.
-    - **ACCESS**: always :attr:`Product.ACCESS`.
+    - **ACCESS** and **ACCESS_MDW**: always :attr:`Product.ACCESS`.
     - **UNKNOWN**: extension fallback only.
 
     Never raises -- product detection must not crash the pipeline.
@@ -194,6 +210,7 @@ def detect_product(path: Path, container: ContainerKind) -> Product:
         ContainerKind.ONENOTE: (Product.ONENOTE, "OneNote magic bytes"),
         ContainerKind.PST: (Product.OUTLOOK, "PST magic bytes"),
         ContainerKind.ACCESS: (Product.ACCESS, "Access engine signature"),
+        ContainerKind.ACCESS_MDW: (Product.ACCESS, "Jet workgroup signature"),
     }
     if container in direct:
         product, source = direct[container]
@@ -344,7 +361,7 @@ def _classify(header: bytes) -> ContainerKind:
     """
     if header.startswith(MAGIC_OLE_CFB):
         return ContainerKind.OLE_CFB
-    if header.startswith(MAGIC_ONENOTE):
+    if header.startswith((MAGIC_ONENOTE, MAGIC_ONENOTE_TOC2)):
         return ContainerKind.ONENOTE
     if header.startswith(MAGIC_PST):
         return ContainerKind.PST
@@ -358,6 +375,48 @@ def _classify(header: bytes) -> ContainerKind:
         return ContainerKind.ACCESS
     sig_13 = header[ACCESS_SIGNATURE_OFFSET : ACCESS_SIGNATURE_OFFSET + len(MAGIC_ACCESS_MDW)]
     return ContainerKind.ACCESS_MDW if sig_13 == MAGIC_ACCESS_MDW else ContainerKind.UNKNOWN
+
+
+def _classify_path(path: Path, header: bytes) -> ContainerKind:
+    """Classify ``path``, looking inside ZIP archives instead of trusting their first bytes."""
+    container = _classify(header)
+    if header.startswith(MAGIC_ZIP):
+        return _classify_zip(path, container)
+    return container
+
+
+def _classify_zip(path: Path, guess: ContainerKind) -> ContainerKind:
+    """Decide between an OPC package, an ODF package and an ordinary archive.
+
+    The decision comes from the archive directory: ``[Content_Types].xml`` makes
+    it OPC, an ODF manifest or mimetype member makes it ODF, and anything else is
+    not an Office file at all.
+
+    ``guess`` is the header-level answer. It is kept when the archive cannot be
+    opened (truncated or damaged), so that the owning handler reports the file as
+    unreadable instead of it being dismissed as "not an Office file".
+    """
+    try:
+        with zipfile.ZipFile(path) as archive:
+            members = {info.filename.lower(): info for info in archive.infolist()}
+            if _OPC_CONTENT_TYPES in members:
+                return ContainerKind.OOXML_ZIP
+            if _is_odf_archive(archive, members):
+                return ContainerKind.ODF_ZIP
+    except (zipfile.BadZipFile, OSError, ValueError, RuntimeError, NotImplementedError):
+        return guess
+    return ContainerKind.UNKNOWN
+
+
+def _is_odf_archive(archive: zipfile.ZipFile, members: dict[str, zipfile.ZipInfo]) -> bool:
+    """Report whether an archive is an OpenDocument package (manifest namespace or mimetype member)."""
+    manifest = members.get(_ODF_MANIFEST)
+    if manifest is not None and manifest.file_size <= _CLASSIFY_MEMBER_LIMIT:
+        content = archive.read(manifest)
+        if any(namespace in content for namespace in _ODF_MANIFEST_NAMESPACES):
+            return True
+    mimetype = members.get(_ODF_MIMETYPE_MEMBER)
+    return mimetype is not None and mimetype.file_size <= _CLASSIFY_MEMBER_LIMIT and archive.read(mimetype).startswith(_ODF_MIMETYPE_PREFIXES)
 
 
 def _is_encrypted(path: Path, container: ContainerKind) -> bool:

@@ -70,6 +70,8 @@ visio.vsdx         encrypted:agile-sha512  info:shape-locked
 | `trivial:xor-obfuscation` | Legacy XOR "encryption" (.doc/.xls) — array reconstructable from known plaintext |
 | `trivial:pst-advisory` | PST open password — CRC-32, encrypts nothing |
 | `trivial:jet-password` | Access .mdb database password — fixed/date-key XOR, instant decode |
+| `trivial:workgroup-password(N)` | N Access workgroup (.mdw) accounts whose passwords decode with the fixed 3DES key |
+| `trivial:project-password` | Project .mpp password stored recoverably |
 | `trivial:cleartext-write` | Word .doc write-reservation — password stored in the clear |
 | `trivial:cleartext-modify` | PowerPoint .ppt modify — password stored in the clear |
 
@@ -122,7 +124,7 @@ Only `encrypted:` gates produce hash lines. `removable:`, `trivial:`, `info:`, `
 - **Counts in parens**: `sheets(3)` not three separate tags
 - **Default passwords tried silently by `opt unlock`** — never shown in `opt info` output
 - **No recovery instructions in the output** — that's what `opt unlock` and `opt advanced` are for
-- **Exit code**: 0 = at least one hash emitted, 1 = no crackable hashes, 2 = error
+- **Exit code**: 0 = every input was examined, 1 = at least one input could not be read, 2 = no input was a recognised Office file (see the exit-code table in the command reference)
 
 ## `opt info --help`
 

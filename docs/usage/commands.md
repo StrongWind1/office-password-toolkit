@@ -551,17 +551,19 @@ The exit code contract is shared across all commands. Each command reaches only 
 | 6 | `refused` | Output would overwrite the input or an existing file (pass `--force`) |
 | 7 | `no hash` | Gate(s) present but none produce a crackable hash (try decode / collide / bypass) |
 
+For `info` and `unlock` over several files the exit code is the highest code any file produced. `info` exits 1 when a file could not be read and 2 when no input was a recognised Office file. `unlock` exits 2 when protection was found but could not be removed, or when a file was not recognised; 4 when a file stays encrypted (its hash is written to stdout and no output file is produced); and 5 for rights-managed files. `advanced bypass` and `advanced strip` exit 4 when the input is encrypted, 2 when protection is present but could not be removed, and 0 with no output file when there was nothing to strip.
+
 Exit codes by command:
 
 | Command | Possible exit codes |
 |---|---|
-| `info` | 0, 1 |
-| `unlock` | 0, 1, 4, 5, 6 |
+| `info` | 0, 1, 2 |
+| `unlock` | 0, 1, 2, 4, 5, 6 |
 | `advanced extract` | 0, 2, 3, 7 |
-| `advanced decode` | 0, 2 |
-| `advanced collide` | 0, 2, 7 |
-| `advanced bypass` | 0, 2, 6 |
-| `advanced strip` | 0, 2, 6 |
-| `advanced decrypt` | 0, 3, 4, 5, 6 |
+| `advanced decode` | 0, 1, 2 |
+| `advanced collide` | 0, 1, 2, 7 |
+| `advanced bypass` | 0, 1, 2, 4, 6 |
+| `advanced strip` | 0, 1, 2, 4, 6 |
+| `advanced decrypt` | 0, 1, 2, 3, 4, 5, 6 |
 | `advanced verify` | 0, 1, 2, 4 |
-| `advanced detail` | 0 |
+| `advanced detail` | 0, 1 |

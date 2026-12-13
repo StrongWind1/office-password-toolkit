@@ -22,6 +22,7 @@ Exit codes are defined in :mod:`office_password_toolkit.constants`.
 
 from __future__ import annotations
 
+import codecs
 import functools
 import json
 import logging
@@ -282,6 +283,20 @@ _STRIPPABLE_RECOVERIES: Final[frozenset[RecoveryClass]] = frozenset(
     }
 )
 
+# What a bypass is expected to remove: protection that is a flag, a record or a
+# tiny verifier.  Decodable or default-password gates are handled by other steps.
+_BYPASS_RECOVERIES: Final[frozenset[RecoveryClass]] = frozenset({RecoveryClass.BYPASS, RecoveryClass.STRIP, RecoveryClass.COLLIDE})
+_NOT_REWRITABLE: Final = "this kind of protection cannot be rewritten for this file type yet"
+_BARE_LABEL: Final = "no password"
+_NAME_COLUMN_LIMIT: Final = 60
+
+# Byte-order marks a wordlist may start with, and the codec that consumes each.
+_BOM_ENCODINGS: Final = (
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+
 _GATE_HUMAN_DESCRIPTIONS: Final[dict[GateType, tuple[str, str]]] = {
     GateType.PROTECT_SHEET: ("sheet protected", "sheets protected"),
     GateType.ALLOW_EDIT_RANGES: ("range password", "range passwords"),
@@ -308,6 +323,41 @@ class _FileResult:
     gates: list[Gate]
     hash_line: str | None
     error: str | None = None
+    hash_lines: tuple[str, ...] = ()
+    hash_format: str = "unified"
+
+
+@dataclass(frozen=True)
+class _InfoOptions:
+    """Output switches of the ``info`` command."""
+
+    no_hash: bool
+    quiet: bool
+    json_output: bool
+
+
+@dataclass(frozen=True)
+class _UnlockRequest:
+    """What the user asked ``unlock`` to do, the same for every file of a batch."""
+
+    out: Path | None
+    password: str | None
+    wordlist: Path | None
+    remove_signatures: bool
+    force: bool
+
+
+@dataclass(frozen=True)
+class _UnlockOutcome:
+    """Result of the strip step for one file.
+
+    ``blocked`` is the reason protection that should have been removable is
+    still in place; ``None`` when nothing was left behind.
+    """
+
+    path: Path | None
+    stripped: int
+    blocked: str | None
 
 
 @dataclass
@@ -324,10 +374,14 @@ class _InfoStats:
     hashes_extracted: int = 0
     hashcat_modes: dict[int, int] = field(default_factory=dict)
     errors: int = 0
+    unrecognised: int = 0
 
     def record(self, result: _FileResult) -> None:
         """Record one file's result into the accumulator."""
         self.total += 1
+        if result.container is ContainerKind.UNKNOWN and result.error is None:
+            self.unrecognised += 1
+            return
         prod = _PRODUCT_DESCRIPTIONS.get(result.product, result.product.value)
         self.by_product[prod] = self.by_product.get(prod, 0) + 1
         if result.error is not None:
@@ -368,6 +422,8 @@ class _InfoStats:
             rows.append(("not recoverable", self.not_recoverable))
         if self.no_protection:
             rows.append(("no protection", self.no_protection))
+        if self.unrecognised:
+            rows.append(("not recognised — not examined", self.unrecognised))
         if rows:
             pad = max(len(label) for label, _ in rows)
             for label, count in rows:
@@ -398,6 +454,9 @@ class _UnlockStats:
     files_written: int = 0
     hashcat_modes: dict[int, int] = field(default_factory=dict)
     errors: int = 0
+    passwords_recovered: int = 0
+    not_removable: int = 0
+    unrecognised: int = 0
 
     def record_product(self, product: Product) -> None:
         """Record the product type for one file."""
@@ -434,8 +493,14 @@ class _UnlockStats:
             rows.append(("no protection — skipped", self.skipped_no_protection))
         if self.skipped_not_recoverable:
             rows.append(("not recoverable — skipped", self.skipped_not_recoverable))
+        if self.passwords_recovered:
+            rows.append(("passwords recovered", self.passwords_recovered))
         if self.still_encrypted:
             rows.append(("still encrypted — hash emitted", self.still_encrypted))
+        if self.not_removable:
+            rows.append(("protection found but not removable", self.not_removable))
+        if self.unrecognised:
+            rows.append(("not recognised — not examined", self.unrecognised))
         if self.files_written:
             rows.append(("files written", self.files_written))
         if rows:
@@ -487,6 +552,29 @@ def _describe_open_gate(gate: Gate) -> str:
     return f"Document-open password{qualifier}"
 
 
+def _gate_secret_label(gate: Gate) -> tuple[str, str]:
+    """Say what a protection gate stores, as (singular, plural)."""
+    if gate.scheme is not None:
+        name = _SCHEME_HUMAN_NAMES.get(gate.scheme, "") if gate.hashcat_mode is not None else ""
+        return (f"{name} hash", f"{name} hashes") if name else ("password hash", "password hashes")
+    if gate.recovery is RecoveryClass.COLLIDE:
+        return ("weak verifier", "weak verifiers")
+    return (_BARE_LABEL, _BARE_LABEL)
+
+
+def _describe_secrets(group: list[Gate]) -> str:
+    """Summarise what the gates of one countable type store, e.g. ``2 with SHA-512 hashes, 1 without password``."""
+    counts: dict[tuple[str, str], int] = {}
+    for gate in group:
+        label = _gate_secret_label(gate)
+        counts[label] = counts.get(label, 0) + 1
+    if len(counts) == 1:
+        singular, plural = next(iter(counts))
+        return singular if len(group) == 1 else plural
+    parts = [f"{n} without password" if plural == _BARE_LABEL else f"{n} with {plural}" for (_, plural), n in counts.items()]
+    return ", ".join(parts)
+
+
 def _describe_protection_gates(gates: list[Gate]) -> list[str]:
     """Group non-OPEN gates by type and produce human-readable description lines."""
     by_type: dict[GateType, list[Gate]] = {}
@@ -501,28 +589,13 @@ def _describe_protection_gates(gates: list[Gate]) -> list[str]:
         singular, plural = _GATE_HUMAN_DESCRIPTIONS.get(gate_type, (gate_type.value, gate_type.value))
 
         if gate_type in (GateType.PROTECT_SHEET, GateType.ALLOW_EDIT_RANGES):
-            with_hash = [g for g in group if g.scheme is not None]
-            without_hash = count - len(with_hash)
             desc = f"1 {singular}" if count == 1 else f"{count} {plural}"
-            if with_hash and without_hash and count > 1:
-                scheme_name = _SCHEME_HUMAN_NAMES.get(with_hash[0].scheme, "hash") if with_hash[0].scheme is not None else "hash"
-                desc += f" ({len(with_hash)} with {scheme_name} hashes, {without_hash} without password)"
-            elif with_hash and count > 1:
-                scheme_name = _SCHEME_HUMAN_NAMES.get(with_hash[0].scheme, "hash") if with_hash[0].scheme is not None else "hash"
-                desc += f" ({scheme_name} hashes)"
-            elif without_hash and count > 1:
-                desc += " (no password)"
-            elif with_hash:
-                scheme_name = _SCHEME_HUMAN_NAMES.get(with_hash[0].scheme, "hash") if with_hash[0].scheme is not None else "hash"
-                desc += f" ({scheme_name} hash)"
-            else:
-                desc += " (no password)"
+            desc += f" ({_describe_secrets(group)})"
         else:
             desc = singular
-            if group[0].scheme is not None:
-                scheme_name = _SCHEME_HUMAN_NAMES.get(group[0].scheme, "")
-                if scheme_name:
-                    desc += f" ({scheme_name})"
+            label = _gate_secret_label(group[0])[0]
+            if label != _BARE_LABEL:
+                desc += f" ({label.removesuffix(' hash')})"
 
         all_strippable = all(g.recovery in _STRIPPABLE_RECOVERIES for g in group)
         all_blocked = all(g.recovery is RecoveryClass.NONE for g in group)
@@ -537,12 +610,15 @@ def _describe_protection_gates(gates: list[Gate]) -> list[str]:
 
 def _action_hint(gates: list[Gate], path: Path) -> str:
     """Produce the action hint for single-file info output."""
+    if all(g.recovery is RecoveryClass.NONE or g.gate is GateType.IRM for g in gates):
+        return "Not recoverable: no password protects this, so there is nothing to recover."
     open_gates = [g for g in gates if g.gate is GateType.OPEN]
-    if open_gates:
-        gate = open_gates[0]
-        mode_str = f"hashcat -m {gate.hashcat_mode}" if gate.hashcat_mode is not None else "hashcat"
-        return f"Crack with {mode_str}, or: opt unlock -p <password>"
-    return f"Run: opt unlock {path.name}"
+    if not open_gates or open_gates[0].recovery in _STRIPPABLE_RECOVERIES:
+        return f"Run: opt unlock {path.name}"
+    gate = open_gates[0]
+    if gate.hashcat_mode is not None:
+        return f"Crack with hashcat -m {gate.hashcat_mode}, or: opt unlock -p <password>"
+    return "No hashcat mode exists for this scheme. With the password: opt unlock -p <password>"
 
 
 def _gate_summary_compact(gates: list[Gate]) -> str:
@@ -588,7 +664,8 @@ def _resolve_inputs(paths: list[Path]) -> list[Path]:
     For explicitly named files: included as-is (the user chose them — detection
     and any "not an Office file" message happen downstream).
 
-    The returned list is sorted by filename for deterministic batch output.
+    The order is the argument order, with each directory expanded in path
+    order, so the n-th stdout line always belongs to the n-th input.
     """
     resolved: list[Path] = []
     for p in paths:
@@ -606,8 +683,15 @@ def _resolve_inputs(paths: list[Path]) -> list[Path]:
         else:
             _err.print(f"[yellow]Skipping {p}: not a file or directory[/]")
             logger.debug("skipping non-file non-directory: %s", p)
-    resolved.sort(key=lambda x: x.name)
     return resolved
+
+
+def _display_names(files: list[Path]) -> dict[Path, str]:
+    """Name each file for a listing: its basename, or its path when two inputs share a basename."""
+    seen: dict[str, int] = {}
+    for f in files:
+        seen[f.name] = seen.get(f.name, 0) + 1
+    return {f: f.name if seen[f.name] == 1 else str(f) for f in files}
 
 
 # ==========================================================================
@@ -625,88 +709,46 @@ def _format_status_tag(status: Status, scheme: str, count: int | None = None) ->
     return f"{status.value}:{scheme}{suffix}"
 
 
-def _build_tags(gates: list[Gate]) -> list[str]:
+def _tag_counts(gates: list[Gate], container: ContainerKind | None, product: Product | None) -> list[tuple[Status, str, int]]:
+    """Group gates into ordered ``(status, scheme, count)`` triples.
+
+    Countable gates (sheets, ranges, workgroup accounts) are counted; every other
+    gate type appears once however many records carry it.  Ordered by severity,
+    then by first appearance.
+    """
+    counts: dict[tuple[Status, str], int] = {}
+    for gate in gates:
+        key = (gate_status(gate, container), gate_scheme_tag(gate, container, product))
+        countable = gate.gate in _COUNTABLE_GATES or (container is ContainerKind.ACCESS_MDW and gate.gate is GateType.OPEN)
+        if countable:
+            counts[key] = counts.get(key, 0) + 1
+        else:
+            counts.setdefault(key, 1)
+    first_seen = {key: index for index, key in enumerate(counts)}
+    ordered = sorted(counts, key=lambda k: (_STATUS_ORDER.get(k[0], len(_STATUS_ORDER)), first_seen[k]))
+    return [(status, scheme, counts[(status, scheme)]) for status, scheme in ordered]
+
+
+def _build_tags(gates: list[Gate], container: ContainerKind | None = None, product: Product | None = None) -> list[str]:
     """Build the ordered list of ``status:scheme`` tags from a file's gate list.
 
-    Countable gates (sheets, ranges) are grouped and counted; all other gate
-    types appear at most once.  Tags are sorted by severity: ``encrypted`` first,
-    then ``removable``, ``trivial``, ``info``, ``blocked``.
+    Tags are sorted by severity: ``encrypted`` first, then ``removable``,
+    ``trivial``, ``info``, ``blocked``.  ``container`` and ``product`` name what
+    the gates were found in, for gates whose tag depends on it.
     """
     if not gates:
         return ["open"]
-
-    # Accumulate unique (status, scheme) pairs, counting only countable gates.
-    tag_counts: dict[tuple[Status, str], int] = {}
-    tag_order: dict[tuple[Status, str], int] = {}
-
-    for gate in gates:
-        status = gate_status(gate)
-        scheme = gate_scheme_tag(gate)
-        key = (status, scheme)
-
-        # Record the first-seen position for stable ordering within a status.
-        if key not in tag_order:
-            tag_order[key] = len(tag_order)
-
-        if gate.gate in _COUNTABLE_GATES:
-            # Countable gates: increment the counter for each occurrence.
-            tag_counts[key] = tag_counts.get(key, 0) + 1
-        else:
-            # Non-countable gates: mark present (1) but never increment beyond that.
-            tag_counts.setdefault(key, 1)
-
-    # Sort by status severity, then by first-seen order within the same status.
-    sorted_keys = sorted(
-        tag_counts,
-        key=lambda k: (_STATUS_ORDER.get(k[0], 99), tag_order.get(k, 99)),
-    )
-
-    tags: list[str] = []
-    for key in sorted_keys:
-        status, scheme = key
-        count = tag_counts[key]
-        # Only show the parenthesized count when it is greater than 1.
-        show_count = count if count > 1 else None
-        tags.append(_format_status_tag(status, scheme, show_count))
-    return tags
+    return [_format_status_tag(status, scheme, count if count > 1 else None) for status, scheme, count in _tag_counts(gates, container, product)]
 
 
-def _build_json_gates(gates: list[Gate]) -> list[dict[str, str | int]]:
+def _build_json_gates(gates: list[Gate], container: ContainerKind | None = None, product: Product | None = None) -> list[dict[str, str | int]]:
     """Build the JSON-serializable gate list for a single file.
 
-    Same grouping/counting logic as ``_build_tags``, but returns a list of dicts
-    with ``status``, ``scheme``, and optionally ``count`` keys.
+    Same grouping and counting as ``_build_tags``, as dicts with ``status``,
+    ``scheme``, and ``count`` when it is greater than one.
     """
-    if not gates:
-        return []
-
-    # Same accumulation as _build_tags but keyed by (status, scheme, gate_type)
-    # so the JSON can carry the gate type if needed in the future.
-    seen: dict[tuple[Status, str], int] = {}
-    order_keys: dict[tuple[Status, str], int] = {}
-
-    for gate in gates:
-        status = gate_status(gate)
-        scheme = gate_scheme_tag(gate)
-        key = (status, scheme)
-
-        if key not in order_keys:
-            order_keys[key] = len(order_keys)
-
-        if gate.gate in _COUNTABLE_GATES:
-            seen[key] = seen.get(key, 0) + 1
-        else:
-            seen.setdefault(key, 1)
-
-    sorted_keys = sorted(
-        seen,
-        key=lambda k: (_STATUS_ORDER.get(k[0], 99), order_keys.get(k, 99)),
-    )
-
     result: list[dict[str, str | int]] = []
-    for key in sorted_keys:
-        status, scheme = key
-        count = seen[key]
+    for status, scheme, count in _tag_counts(gates, container, product):
         entry: dict[str, str | int] = {"status": status.value, "scheme": scheme}
         if count > 1:
             entry["count"] = count
@@ -748,9 +790,47 @@ def _candidate_passwords(password: str | None, wordlist: Path | None) -> list[st
     if password is not None:
         candidates.append(password)
     if wordlist is not None:
-        candidates.extend(wordlist.read_text(encoding="utf-8", errors="replace").splitlines())
+        candidates.extend(_read_wordlist(wordlist))
     logger.debug("candidates: %d total (%d defaults, user=%s, wordlist=%s)", len(candidates), n_defaults, "yes" if password is not None else "no", str(wordlist) if wordlist is not None else "none")
     return candidates
+
+
+def _read_wordlist(wordlist: Path) -> list[str]:
+    """Read candidate passwords from ``wordlist``, one per line.
+
+    A UTF-8 or UTF-16 byte-order mark selects the encoding and is not part of
+    the first password.  Lines are split on line feeds only, with one trailing
+    carriage return removed, so a password may contain any other character.
+    Without a mark, each line is UTF-8 where that is valid and Latin-1 where it
+    is not, and the number of Latin-1 lines is reported, so no byte is ever
+    silently replaced.
+    """
+    raw = wordlist.read_bytes()
+    encoding = next((name for mark, name in _BOM_ENCODINGS if raw.startswith(mark)), None)
+    if encoding is None:
+        lines, legacy = _decode_lines(raw)
+        if legacy:
+            _err.print(f"[yellow]{wordlist.name}: {legacy} line{'s' if legacy != 1 else ''} not valid UTF-8, read as Latin-1.[/]")
+    else:
+        try:
+            lines = raw.decode(encoding).split("\n")
+        except UnicodeDecodeError as exc:
+            _err.print(f"[red]{wordlist.name} cannot be decoded as {encoding}:[/] {exc}")
+            raise typer.Exit(code=EXIT_ERROR) from exc
+    return [line.removesuffix("\r") for line in lines if line.removesuffix("\r")]
+
+
+def _decode_lines(raw: bytes) -> tuple[list[str], int]:
+    """Decode an unmarked wordlist line by line; return the lines and how many needed Latin-1."""
+    lines: list[str] = []
+    legacy = 0
+    for chunk in raw.split(b"\n"):
+        try:
+            lines.append(chunk.decode("utf-8"))
+        except UnicodeDecodeError:
+            lines.append(chunk.decode("latin-1"))
+            legacy += 1
+    return lines, legacy
 
 
 def _decrypt_with_candidates(path: Path, out: Path, candidates: list[str]) -> bool:
@@ -820,30 +900,6 @@ def _extract_hashes_safe(path: Path) -> list[ExtractedHash]:
         raise UnreadableFileError(msg) from exc
 
 
-def _emit_hashes(path: Path) -> None:
-    """Print every crackable hash line for ``path`` to stdout.
-
-    Filters out fast-verifier schemes (XOR/PST) since those are handled by
-    ``decode`` / ``collide``, not by GPU cracking.
-    """
-    hashes = _extract_hashes_safe(path)
-    if not hashes:
-        _err.print("[yellow]No crackable hash found.[/]")
-        return
-    for extracted in hashes:
-        typer.echo(extracted.value)
-
-
-def _is_unrecoverable(path: Path) -> bool:
-    """Return ``True`` if the file's protection has no password secret to recover.
-
-    Currently this checks for IRM/RMS, where the content key is held off-file
-    by an enterprise certificate or Rights Management server.
-    """
-    gates = _get_gates(path)
-    return any(gate.gate is GateType.IRM and gate.recovery is RecoveryClass.NONE for gate in gates)
-
-
 # ==========================================================================
 # Root callback -- global options (--version, --debug)
 # ==========================================================================
@@ -911,36 +967,35 @@ def _pick_hash_line(path: Path, *, use_unified: bool) -> str | None:
     """Extract the primary crackable hash line for ``path``.
 
     Returns the formatted hash string or ``None`` when no crackable hash exists.
-    Filters out fast-verifier schemes (XOR/PST) since those are decode/collide
-    targets, not GPU crack targets.
     """
-    hashes = _extract_hashes_safe(path)
-    if not hashes:
-        return None
-    # Pick the first hash (document-open encryption, the primary crack target).
-    h = hashes[0]
-    if use_unified and h.opt_value is not None:
-        return h.opt_value
-    # Fallback to hashcat format (always available).
-    return h.value
+    lines = _hash_lines(_extract_hashes_safe(path), use_unified=use_unified)
+    return lines[0] if lines else None
 
 
-def _info_emit_json(
-    file_result: _FileResult,
-    *,
-    use_unified: bool,
-    json_records: list[dict[str, object]],
-) -> None:
+def _hash_lines(hashes: list[ExtractedHash], *, use_unified: bool) -> list[str]:
+    """Format every extracted hash, document-open hashes first.
+
+    The document-open hash is the crack target, so it leads; hashes of other
+    gates (macro project, sheet protection) follow in extraction order.
+    """
+    ordered = [h for h in hashes if h.gate is GateType.OPEN] + [h for h in hashes if h.gate is not GateType.OPEN]
+    return [h.opt_value if use_unified and h.opt_value is not None else h.value for h in ordered]
+
+
+def _info_emit_json(file_result: _FileResult, *, json_records: list[dict[str, object]]) -> None:
     """Append a JSON record for one file (flushed in bulk by the caller)."""
     record: dict[str, object] = {
         "path": str(file_result.path),
         "container": file_result.container.value,
         "product": file_result.product.value,
-        "gates": _build_json_gates(file_result.gates),
+        "gates": _build_json_gates(file_result.gates, file_result.container, file_result.product),
     }
+    if file_result.error is not None:
+        record["error"] = file_result.error
     if file_result.hash_line is not None:
         record["hash"] = file_result.hash_line
-        record["hash_format"] = "unified" if use_unified else "hashcat"
+        record["hashes"] = list(file_result.hash_lines)
+        record["hash_format"] = file_result.hash_format
     json_records.append(record)
 
 
@@ -961,47 +1016,46 @@ def _info_print_single(file_result: _FileResult) -> None:
     _err.print(f"  {_action_hint(file_result.gates, file_result.path)}")
 
 
-def _info_print_table_line(file_result: _FileResult, pad_to: int) -> None:
+def _info_print_table_line(file_result: _FileResult, name: str, pad_to: int) -> None:
     """Print one compact table line for multi-file info output to stderr."""
     status_word = _file_status_word(file_result.gates)
     if file_result.error is not None:
         # Never show the "no protection" status word for a file that was not examined.
         status_word = "unreadable"
         summary = file_result.error
+    elif file_result.container is ContainerKind.UNKNOWN:
+        status_word = "unrecognised"
+        summary = "not an Office file — not examined"
     elif not file_result.gates:
         summary = ""
     else:
         open_gates = [g for g in file_result.gates if g.gate is GateType.OPEN]
         summary = _describe_open_gate(open_gates[0]) if open_gates else _gate_summary_compact(file_result.gates)
-    padded = file_result.path.name.ljust(pad_to)
+    padded = name.ljust(pad_to)
     status_padded = status_word.ljust(16)
     _err.print(f"{padded}  {status_padded}{summary}")
 
 
-def _info_emit_results(
-    results: list[_FileResult],
-    *,
-    stats: _InfoStats,
-    single_file: bool,
-    no_hash: bool,
-    quiet: bool,
-    json_output: bool,
-    max_name_len: int,
-) -> None:
-    """Emit per-file output (stderr + stdout hash lines) and accumulate stats."""
+def _info_emit_results(results: list[_FileResult], *, stats: _InfoStats, options: _InfoOptions, names: dict[Path, str]) -> None:
+    """Emit per-file output (stderr + stdout hash lines) and accumulate stats.
+
+    Every input gets exactly one stdout line, blank when it has no hash, so the
+    n-th line always belongs to the n-th input: unrecognised and unreadable files
+    included.
+    """
+    single_file = len(results) == 1
+    pad_to = min(max((len(name) for name in names.values()), default=0), _NAME_COLUMN_LIMIT)
     for file_result in results:
-        if file_result.container is ContainerKind.UNKNOWN and file_result.error is None:
-            if single_file:
-                _err.print(f"{file_result.path.name} — not a recognized Office file, skipping.")
-            continue
         stats.record(file_result)
-        if not quiet and not json_output:
-            if single_file:
-                _info_print_single(file_result)
+        if not options.quiet and not options.json_output:
+            if not single_file:
+                _info_print_table_line(file_result, names[file_result.path], pad_to)
+            elif file_result.container is ContainerKind.UNKNOWN and file_result.error is None:
+                _err.print(f"{file_result.path.name} — not a recognized Office file; not examined.")
             else:
-                _info_print_table_line(file_result, max_name_len)
+                _info_print_single(file_result)
         # Hash line to stdout AFTER the stderr status so they group visually.
-        if not no_hash:
+        if not options.no_hash:
             typer.echo(file_result.hash_line if file_result.hash_line is not None else "")
 
 
@@ -1026,19 +1080,29 @@ def _examine_file(path: Path, *, use_unified: bool, want_hash: bool) -> _FileRes
     whatever was learned about its container and product, so it is reported as
     unreadable and never as unprotected.
     """
+    hash_format = "unified" if use_unified else "hashcat"
     try:
         result = detect_file(path)
     except OSError as exc:
-        return _FileResult(path=path, product=Product.UNKNOWN, container=ContainerKind.UNKNOWN, encrypted=False, gates=[], hash_line=None, error=str(exc))
+        return _FileResult(path=path, product=Product.UNKNOWN, container=ContainerKind.UNKNOWN, encrypted=False, gates=[], hash_line=None, error=str(exc), hash_format=hash_format)
     _log_detect_result(result)
     try:
         gates = _get_gates(path)
         _log_gates(gates)
-        hash_line = _pick_hash_line(path, use_unified=use_unified) if want_hash else None
+        lines = _hash_lines(_extract_hashes_safe(path), use_unified=use_unified) if want_hash else []
     except (UnreadableFileError, OSError) as exc:
         logger.debug("error processing %s: %s", path, exc)
-        return _FileResult(path=path, product=result.product, container=result.container, encrypted=result.encrypted, gates=[], hash_line=None, error=str(exc))
-    return _FileResult(path=path, product=result.product, container=result.container, encrypted=result.encrypted, gates=gates, hash_line=hash_line)
+        return _FileResult(path=path, product=result.product, container=result.container, encrypted=result.encrypted, gates=[], hash_line=None, error=str(exc), hash_format=hash_format)
+    return _FileResult(
+        path=path,
+        product=result.product,
+        container=result.container,
+        encrypted=result.encrypted,
+        gates=gates,
+        hash_line=lines[0] if lines else None,
+        hash_lines=tuple(lines),
+        hash_format=hash_format,
+    )
 
 
 # ==========================================================================
@@ -1059,11 +1123,12 @@ def info(
 ) -> None:
     """Show protection gates on Office files and emit crackable hashes.
 
-    stdout: crackable hash lines (one per file, blank line if none) -- pipe to hashcat.
+    stdout: crackable hash lines (one per input, blank line if none) -- pipe to hashcat.
     stderr: human-readable protection summary per file.
 
     Accepts individual files, directories (recursively finds Office files), and
-    shell glob patterns.
+    shell glob patterns.  Exits 1 when a file could not be read, 2 when no input
+    is a recognised Office file.
 
     Examples:
       opt info secret.xlsx                  Show protection details
@@ -1082,12 +1147,7 @@ def info(
 
     use_unified = format_.lower() in ("unified", "json")
     start_time = time.monotonic()
-    single_file = len(files) == 1
-    max_name_len = min(max(len(f.name) for f in files), 60)
-
-    json_records: list[dict[str, object]] = []
-    stats = _InfoStats()
-    results: list[_FileResult] = []
+    options = _InfoOptions(no_hash=no_hash, quiet=quiet, json_output=json_output)
 
     workers = jobs if jobs > 0 else (os.cpu_count() or 4)
     debug_active = logger.isEnabledFor(logging.DEBUG)
@@ -1099,126 +1159,145 @@ def info(
         with ProcessPoolExecutor(max_workers=workers) as executor:
             results = list(executor.map(_info_one_file, work_args, chunksize=chunksize))
     else:
-        for path in files:
-            logger.debug("processing: %s", path)
-            file_result = _examine_file(path, use_unified=use_unified, want_hash=not no_hash)
-            results.append(file_result)
-            if json_output:
-                _info_emit_json(file_result, use_unified=use_unified, json_records=json_records)
+        results = [_examine_file(path, use_unified=use_unified, want_hash=not no_hash) for path in files]
 
-    _info_emit_results(results, stats=stats, single_file=single_file, no_hash=no_hash, quiet=quiet, json_output=json_output, max_name_len=max_name_len)
+    stats = _InfoStats()
+    _info_emit_results(results, stats=stats, options=options, names=_display_names(files))
 
-    if not quiet and not json_output and not single_file:
+    if not quiet and not json_output and len(files) > 1:
         stats.elapsed = time.monotonic() - start_time
         _err.print(f"\n{stats.format()}")
 
     if json_output and not quiet:
+        json_records: list[dict[str, object]] = []
+        for file_result in results:
+            _info_emit_json(file_result, json_records=json_records)
         sys.stderr.write(json.dumps({"files": json_records}, indent=2) + "\n")
 
-    # A file that could not be read is not a clean result: say so in the exit code.
+    # A file that could not be read is not a clean result, and neither is a run
+    # in which nothing was an Office file: say so in the exit code.
     if any(r.error is not None for r in results):
         raise typer.Exit(code=EXIT_ERROR)
+    if all(r.container is ContainerKind.UNKNOWN for r in results):
+        raise typer.Exit(code=EXIT_UNSUPPORTED)
 
 
 # ==========================================================================
 # unlock command -- recovery ladder helpers
 # ==========================================================================
-def _unlock_decode(path: Path, result: DetectResult, *, force: bool, tmp_dir: Path | None = None) -> Path | None:
-    """Step 1: decode keyless obfuscation if applicable.
+def _unlock_decode(path: Path, result: DetectResult, gates: list[Gate], tmp_dir: Path) -> tuple[Path | None, bool]:
+    """Step 1: undo keyless obfuscation and read out passwords that are stored recoverably.
 
-    Handles: Outlook PST/OST body cipher, Access Jet .mdb password recovery,
-    and Access MDW workgroup account password recovery.  Returns the decoded
-    output path on success, ``None`` when the step does not apply.
+    Handles the Outlook PST/OST body cipher (writes a decoded store into
+    ``tmp_dir``), the Access Jet database password and the Access workgroup
+    account passwords (both printed; the file itself needs no rewriting).
 
-    When ``tmp_dir`` is given, intermediates are written there instead of next
-    to the input (used by ``unlock`` to keep intermediates temporary).
+    Returns ``(decoded_file, password_recovered)``.
     """
     if result.container is ContainerKind.ACCESS:
-        return _unlock_decode_access(path)
+        return None, _unlock_decode_access(path, gates)
     if result.container is ContainerKind.ACCESS_MDW:
-        return _unlock_decode_mdw(path)
-    if result.container is not ContainerKind.PST:
-        return None
-    pst_handler = handler_for(result.container)
-    decode_fn = getattr(pst_handler, "decode_body", None)
+        return None, _unlock_decode_mdw(path)
+    if result.container is ContainerKind.PST:
+        return _unlock_decode_pst(path, tmp_dir), False
+    return None, False
+
+
+def _unlock_decode_pst(path: Path, tmp_dir: Path) -> Path | None:
+    """Decode a PST body cipher into ``tmp_dir``; ``None`` when there is nothing to decode."""
+    decode_fn = getattr(handler_for(ContainerKind.PST), "decode_body", None)
     if decode_fn is None:
         return None
-    decode_target = (tmp_dir / f"decoded{path.suffix}") if tmp_dir else _derive_output(path, "unlocked")
+    decode_target = tmp_dir / f"decoded{path.suffix}"
     try:
-        if not tmp_dir:
-            _guard_output(path, decode_target, force=force)
         decode_fn(path, decode_target)
-    except (NotImplementedError, LookupError, ValueError, SystemExit):
-        logger.debug("PST decode step did not apply or failed for %s", path)
+    except (NotImplementedError, LookupError, ValueError) as exc:
+        logger.debug("PST decode step did not apply or failed for %s: %s", path, exc)
         return None
     logger.debug("decoded %s -> %s", path, decode_target)
     return decode_target
 
 
-def _unlock_decode_access(path: Path) -> Path | None:
-    """Recover a Jet .mdb password instantly (DECODE class) and print it."""
+def _decodable_jet_password(path: Path, gates: list[Gate]) -> str | None:
+    """Return the Jet database password when the header stores it recoverably, else ``None``.
+
+    Only a database whose open gate is a header decode qualifies.  Databases
+    with real encryption (ACE, Money's MSISAM) keep other data in the same
+    header bytes, and decoding those would print garbage.
+    """
+    if not any(g.gate is GateType.OPEN and g.recovery is RecoveryClass.DECODE for g in gates):
+        return None
     header = read_header(path)
-    if header is None:
+    if header is None or header.engine not in (AccessEngine.JET3, AccessEngine.JET4):
         return None
-    decode = decode_jet_password(header)
-    if decode.recovered is not None:
-        _err.print(f"[green]Database password recovered:[/] [bold]{decode.recovered!r}[/]")
-    return None
+    return decode_jet_password(header).recovered or None
 
 
-def _unlock_decode_mdw(path: Path) -> Path | None:
-    """Recover all ULS account passwords from a .mdw workgroup file."""
-    data = path.read_bytes()
-    result = parse_mdw(data)
+def _unlock_decode_access(path: Path, gates: list[Gate]) -> bool:
+    """Recover a Jet .mdb password instantly (DECODE class) and print it; report whether one was found."""
+    recovered = _decodable_jet_password(path, gates)
+    if recovered is None:
+        return False
+    _err.print(f"  [green]Database password recovered:[/] [bold]{recovered!r}[/]")
+    return True
+
+
+def _unlock_decode_mdw(path: Path) -> bool:
+    """Recover all ULS account passwords from a .mdw workgroup file; report whether any was found."""
+    result = parse_mdw(path.read_bytes())
     if result is None:
-        return None
+        return False
+    found = False
     for acc in result.accounts:
         if acc.is_group or not acc.password:
             continue
+        found = True
         pid_info = f" PID={acc.pid!r}" if acc.pid else ""
-        _err.print(f"[green]ULS account {acc.name!r}:[/] password=[bold]{acc.password!r}[/]{pid_info}")
+        _err.print(f"  [green]ULS account {acc.name!r}:[/] password=[bold]{acc.password!r}[/]{pid_info}")
     if result.workgroup and result.workgroup.workgroup_id.strip():
         wg = result.workgroup
-        _err.print(f"[green]Workgroup:[/] WID={wg.workgroup_id!r} Name={wg.owner_name!r} Org={wg.organisation!r}")
-    return None
+        _err.print(f"  [green]Workgroup:[/] WID={wg.workgroup_id!r} Name={wg.owner_name!r} Org={wg.organisation!r}")
+    return found
 
 
-def _unlock_decrypt(
-    source: Path,
-    password: str | None,
-    wordlist: Path | None,
-    *,
-    force: bool,
-    tmp_dir: Path | None = None,
-) -> tuple[Path | None, int]:
-    """Step 2: decrypt open-encryption with defaults then user-supplied candidates.
+def _has_open_password(result: DetectResult, gates: list[Gate]) -> bool:
+    """Report whether a password can open more of this file than a strip can.
 
-    Returns ``(produced_path, exit_code)``.  ``produced_path`` is the decrypted
-    file on success, ``None`` when the file is not encrypted.  ``exit_code`` is
-    ``EXIT_OK`` on success or skip, or a terminal code (``EXIT_CRACK_REQUIRED``,
-    ``EXIT_UNRECOVERABLE``) when the step fails -- the caller decides whether to
-    abort or continue with the next file.
-
-    When ``tmp_dir`` is given, the decrypted file is written there instead of
-    next to the input (used by ``unlock`` to keep intermediates temporary).
+    True for real encryption, and for legacy XOR obfuscation: that is not
+    encryption, but when the scramble cannot be undone from known plaintext the
+    password is the only way in.
     """
-    decrypt_result = detect_file(source)
-    if not decrypt_result.encrypted:
-        logger.debug("not encrypted, skipping decrypt step")
-        return None, EXIT_OK
+    xor = result.container is ContainerKind.OLE_CFB and any(g.gate is GateType.OPEN and g.recovery is RecoveryClass.DECODE for g in gates)
+    return result.encrypted or xor
 
-    if _is_unrecoverable(source):
+
+def _unlock_decrypt(source: Path, password: str | None, wordlist: Path | None, tmp_dir: Path) -> tuple[Path | None, int]:
+    """Step 2: open the file with the built-in defaults, then the user's candidates.
+
+    Returns ``(decrypted_file, exit_code)``.  ``decrypted_file`` is ``None`` when
+    nothing was decrypted.  ``exit_code`` is ``EXIT_OK`` when the ladder may
+    continue (decrypted, nothing to decrypt, or an obfuscation the strip step can
+    still undo), and otherwise says why it must stop: ``EXIT_CRACK_REQUIRED``,
+    ``EXIT_UNRECOVERABLE`` or ``EXIT_UNSUPPORTED``.
+    """
+    result = detect_file(source)
+    gates = _get_gates(source)
+    if not _has_open_password(result, gates):
+        logger.debug("no open password, skipping decrypt step")
+        return None, EXIT_OK
+    if any(g.gate is GateType.IRM and g.recovery is RecoveryClass.NONE for g in gates):
         logger.debug("IRM/RMS detected, skipping decrypt step")
         return None, EXIT_UNRECOVERABLE
 
-    decrypt_target = (tmp_dir / f"decrypted{source.suffix}") if tmp_dir else _derive_output(source, "unlocked")
+    decrypt_target = tmp_dir / f"decrypted{source.suffix}"
     try:
-        if not tmp_dir:
-            _guard_output(source, decrypt_target, force=force)
         opened = _decrypt_with_candidates(source, decrypt_target, _candidate_passwords(password, wordlist))
-    except (NotImplementedError, LookupError, SystemExit) as exc:
+    except (NotImplementedError, LookupError) as exc:
         logger.debug("decrypt unavailable: %s", exc)
         opened = False
+        if result.encrypted:
+            _err.print(f"  [yellow]Decryption is not available for this file:[/] {exc}")
+            return None, EXIT_UNSUPPORTED
     except ValueError as exc:
         # Not a wrong password (that is WrongPasswordError, handled per candidate):
         # the file cannot be decrypted at all, so do not tell the user to crack it.
@@ -1228,10 +1307,8 @@ def _unlock_decrypt(
     if opened:
         logger.debug("decrypted %s -> %s", source, decrypt_target)
         return decrypt_target, EXIT_OK
-
-    if not tmp_dir:
-        _emit_hashes(source)
-    return None, EXIT_CRACK_REQUIRED
+    # Obfuscation only: the strip step may still undo it without the password.
+    return None, EXIT_CRACK_REQUIRED if result.encrypted else EXIT_OK
 
 
 def _unlock_collide(source: Path) -> None:
@@ -1248,149 +1325,155 @@ def _unlock_collide(source: Path) -> None:
         _err.print(f"[cyan]{gate.display_name}[/]: [bold]collide[/] [dim]-- {gate.note}[/]")
 
 
-def _unlock_one_file(
-    path: Path,
-    *,
-    out: Path | None,
-    password: str | None,
-    wordlist: Path | None,
-    remove_signatures: bool,
-    force: bool,
-    stats: _UnlockStats,
-) -> int:
+def _unlock_one_file(path: Path, request: _UnlockRequest, stats: _UnlockStats) -> int:
     """Process one file through the recovery ladder, returning the exit code."""
     result = detect_file(path)
-    gates = _get_gates(path)
     stats.record_product(result.product)
     logger.debug("unlock: processing %s", path)
-
     _err.print(f"\n[bold]{_file_header(path, result.product, encrypted=result.encrypted)}[/]")
 
+    if result.error is not None:
+        raise UnreadableFileError(result.error)
+    if result.container is ContainerKind.UNKNOWN:
+        _err.print("  Not a recognized Office file — not examined.")
+        stats.unrecognised += 1
+        return EXIT_UNSUPPORTED
+
+    gates = _get_gates(path)
     if not gates and not result.encrypted:
         _err.print("  No protection, nothing to do.")
         stats.skipped_no_protection += 1
         return EXIT_OK
-
-    if _is_unrecoverable(path):
+    if any(g.gate is GateType.IRM and g.recovery is RecoveryClass.NONE for g in gates):
         _err.print("  [yellow]Rights management (IRM) — not recoverable.[/]")
         stats.skipped_not_recoverable += 1
-        return EXIT_OK
+        return EXIT_UNRECOVERABLE
 
-    found_parts: list[str] = []
-    open_gates = [g for g in gates if g.gate is GateType.OPEN]
-    if open_gates:
-        found_parts.append(_describe_open_gate(open_gates[0]))
-    found_parts.extend(_describe_protection_gates(gates))
+    found_parts = [_describe_open_gate(g) for g in gates if g.gate is GateType.OPEN][:1] + _describe_protection_gates(gates)
     if found_parts:
         joined = ", ".join(found_parts)
         _err.print(f"  Found: {joined[0].lower()}{joined[1:]}")
 
-    exit_code = EXIT_OK
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        source: Path = path
-        was_decrypted = False
-        members_stripped = 0
-
-        decoded = _unlock_decode(path, result, force=force, tmp_dir=tmp)
-        if decoded is not None:
-            source = decoded
-
-        decrypted, decrypt_exit = _unlock_decrypt(source, password, wordlist, force=force, tmp_dir=tmp)
-        if decrypt_exit != EXIT_OK:
-            exit_code = decrypt_exit
-        if decrypted is not None:
-            source = decrypted
-            was_decrypted = True
-
-        _unlock_collide(source)
-
-        final_out = _unlock_produce_output(path, source, out=out, remove_signatures=remove_signatures, force=force)
-        if isinstance(final_out, Path):
-            members_stripped = _count_stripped(path, source, final_out)
-        else:
-            members_stripped = 0
-            final_out = None
-
-        _unlock_report(path, gates, open_gates, stats, was_decrypted=was_decrypted, members_stripped=members_stripped, final_out=final_out)
-
-    return exit_code
+        return _unlock_ladder(path, result, gates, request, tmp=Path(tmpdir), stats=stats)
 
 
-def _unlock_produce_output(
-    original: Path,
-    source: Path,
-    *,
-    out: Path | None,
-    remove_signatures: bool,
-    force: bool,
-) -> Path | None:
-    """Write the final ``.unlocked`` output from bypass or copy."""
-    current_gates = _get_gates(source)
-    if current_gates:
-        target = out if out is not None else _derive_output(original, "unlocked")
-        try:
-            _guard_output(original, target, force=force)
-            changed = bypass_file(source, target, remove_signatures=remove_signatures)
-        except (NotImplementedError, LookupError, SystemExit) as exc:
-            logger.debug("bypass failed for %s: %s", source, exc)
-            return None
-        if not changed:
-            target.unlink(missing_ok=True)
-            return None
-        return target
+def _unlock_ladder(path: Path, result: DetectResult, gates: list[Gate], request: _UnlockRequest, *, tmp: Path, stats: _UnlockStats) -> int:
+    """Walk decode, decrypt, collide and strip for one file whose gates are known."""
+    source = path
+    decoded, recovered = _unlock_decode(path, result, gates, tmp)
+    if decoded is not None:
+        source = decoded
+    if recovered:
+        stats.passwords_recovered += 1
+
+    decrypted, decrypt_exit = _unlock_decrypt(source, request.password, request.wordlist, tmp)
+    if decrypt_exit != EXIT_OK:
+        # Stripping flags around ciphertext would produce a file that is named
+        # "unlocked" and is not, so the ladder stops here.
+        _unlock_report_locked(path, gates, stats, decrypt_exit)
+        return decrypt_exit
+    if decrypted is not None:
+        source = decrypted
+
+    _unlock_collide(source)
+    outcome = _unlock_produce_output(path, source, request)
+    return _unlock_report(stats, outcome, was_decrypted=decrypted is not None, recovered=recovered)
+
+
+def _unlock_report_locked(path: Path, gates: list[Gate], stats: _UnlockStats, decrypt_exit: int) -> None:
+    """Report a file the decrypt step could not open, and emit its hashes when cracking is the way forward."""
+    if decrypt_exit == EXIT_UNRECOVERABLE:
+        stats.skipped_not_recoverable += 1
+        return
+    if decrypt_exit != EXIT_CRACK_REQUIRED:
+        stats.errors += 1
+        return
+    _err.print("  [yellow]Cannot decrypt without the password[/]")
+    stats.still_encrypted += 1
+    mode = next((g.hashcat_mode for g in gates if g.hashcat_mode is not None), None)
+    if mode is not None:
+        _err.print(f"  Hash for cracking (hashcat -m {mode}):")
+        stats.hashcat_modes[mode] = stats.hashcat_modes.get(mode, 0) + 1
+    for extracted in _extract_hashes_safe(path):
+        # A line announced for hashcat must be one hashcat can load.
+        typer.echo(extracted.value if extracted.hashcat_mode is not None else (extracted.opt_value or extracted.value))
+
+
+def _unlock_produce_output(original: Path, source: Path, request: _UnlockRequest) -> _UnlockOutcome:
+    """Strip what can be stripped and write the final ``.unlocked`` output.
+
+    What an earlier step produced is never thrown away: when nothing can be
+    stripped from a decoded or decrypted intermediate, that intermediate is the
+    output.
+    """
+    target = request.out if request.out is not None else _derive_output(original, "unlocked")
+    gates_before = _get_gates(source)
+    blocked: str | None = None
+    if gates_before:
+        _guard_output(original, target, force=request.force)
+        stripped, blocked = _try_bypass(source, target, gates_before, remove_signatures=request.remove_signatures)
+        if stripped:
+            return _UnlockOutcome(path=target, stripped=stripped, blocked=blocked)
     if source != original:
-        target = out if out is not None else _derive_output(original, "unlocked")
-        _guard_output(original, target, force=force)
+        _guard_output(original, target, force=request.force)
         shutil.copy2(source, target)
-        return target
-    return None
+        return _UnlockOutcome(path=target, stripped=0, blocked=blocked)
+    return _UnlockOutcome(path=None, stripped=0, blocked=blocked)
 
 
-def _count_stripped(original: Path, source: Path, final_out: Path) -> int:
-    """Return the number of members stripped by comparing source vs output gates."""
-    source_gates = _get_gates(source) if source != original else _get_gates(original)
-    final_gates = _get_gates(final_out)
-    return max(0, len(source_gates) - len(final_gates))
+def _removable(gates: list[Gate]) -> list[Gate]:
+    """Gates a bypass is expected to remove: flag flips, record strips and tiny verifiers."""
+    return [g for g in gates if g.recovery in _BYPASS_RECOVERIES and g.gate is not GateType.SIGNATURE]
 
 
-def _unlock_report(
-    path: Path,
-    gates: list[Gate],
-    open_gates: list[Gate],
-    stats: _UnlockStats,
-    *,
-    was_decrypted: bool,
-    members_stripped: int,
-    final_out: Path | None,
-) -> None:
-    """Print the per-file narrative and update stats."""
-    if was_decrypted and members_stripped:
-        _err.print(f"  Decrypted, stripped protection from {members_stripped} member{'s' if members_stripped != 1 else ''}")
+def _try_bypass(source: Path, target: Path, gates_before: list[Gate], *, remove_signatures: bool) -> tuple[int, str | None]:
+    """Run the bypass; return how many gates it removed and, if some could not be removed, why.
+
+    A bypass that changes nothing leaves no file behind.  When removable gates
+    were present and nothing changed, that is reported: it is not the same as
+    having had nothing to remove.
+    """
+    try:
+        changed = bypass_file(source, target, remove_signatures=remove_signatures)
+    except (NotImplementedError, LookupError, ValueError) as exc:
+        logger.debug("bypass failed for %s: %s", source, exc)
+        target.unlink(missing_ok=True)
+        return 0, str(exc)
+    if not changed:
+        target.unlink(missing_ok=True)
+        return 0, _NOT_REWRITABLE if _removable(gates_before) else None
+    remaining = _get_gates(target)
+    return max(1, len(gates_before) - len(remaining)), None
+
+
+def _unlock_report(stats: _UnlockStats, outcome: _UnlockOutcome, *, was_decrypted: bool, recovered: bool) -> int:
+    """Print the per-file narrative, update stats, and return the file's exit code."""
+    plural = "s" if outcome.stripped != 1 else ""
+    if was_decrypted and outcome.stripped:
+        _err.print(f"  Decrypted, stripped protection from {outcome.stripped} member{plural}")
         stats.decrypted += 1
         stats.protection_stripped += 1
     elif was_decrypted:
         _err.print("  Decrypted")
         stats.decrypted += 1
-    elif members_stripped:
-        _err.print(f"  Stripped protection from {members_stripped} member{'s' if members_stripped != 1 else ''}")
+    elif outcome.stripped:
+        _err.print(f"  Stripped protection from {outcome.stripped} member{plural}")
         stats.protection_stripped += 1
 
-    if final_out is not None:
-        remaining = _get_gates(final_out)
+    if outcome.path is not None:
+        remaining = _get_gates(outcome.path)
         status_desc = "no protection remaining" if not remaining else f"{len(remaining)} gate{'s' if len(remaining) != 1 else ''} remaining"
-        _err.print(f"  [green]Wrote:[/] {final_out} ({status_desc})")
+        _err.print(f"  [green]Wrote:[/] {outcome.path} ({status_desc})")
         stats.files_written += 1
-    elif open_gates and not was_decrypted:
-        _err.print("  [yellow]Cannot decrypt without password[/]")
-        stats.still_encrypted += 1
-        for gate in gates:
-            if gate.hashcat_mode is not None:
-                _err.print(f"  Hash for cracking (hashcat -m {gate.hashcat_mode}):")
-                stats.hashcat_modes[gate.hashcat_mode] = stats.hashcat_modes.get(gate.hashcat_mode, 0) + 1
-                break
-        for h in _extract_hashes_safe(path):
-            typer.echo(h.opt_value or h.value)
+    if outcome.blocked is not None:
+        _err.print(f"  [yellow]Protection could not be removed:[/] {outcome.blocked}")
+        stats.not_removable += 1
+    if outcome.path is None and outcome.blocked is None and not recovered:
+        _err.print("  Nothing here can be removed without the password.")
+    # Protection that stays in place is a failure of this file only when nothing
+    # else was achieved for it.
+    return EXIT_UNSUPPORTED if outcome.blocked is not None and outcome.path is None else EXIT_OK
 
 
 # ==========================================================================
@@ -1416,7 +1499,8 @@ def unlock(
 
     Walks the recovery ladder per file: decode, decrypt, collide, bypass.
     Each step degrades gracefully when it does not apply.  Produces a single
-    ``.unlocked`` output file per input when any step succeeds.
+    ``.unlocked`` output file per input when any step succeeds.  A file that
+    stays encrypted gets no output: its hash goes to stdout instead.
 
     Examples:
       opt unlock secret.xlsx                       Auto-recover
@@ -1435,17 +1519,11 @@ def unlock(
 
     start_time = time.monotonic()
     stats = _UnlockStats()
+    request = _UnlockRequest(out=out, password=password, wordlist=wordlist, remove_signatures=remove_signatures, force=force)
     worst_exit = EXIT_OK
 
     for path in files:
-        try:
-            file_exit = _unlock_one_file(path, out=out, password=password, wordlist=wordlist, remove_signatures=remove_signatures, force=force, stats=stats)
-        except UnreadableFileError as exc:
-            # Raised before or after the per-file header, so name the file again.
-            _err.print(f"  [red]Could not read {path.name}:[/] {exc}")
-            stats.errors += 1
-            file_exit = EXIT_ERROR
-        worst_exit = max(worst_exit, file_exit)
+        worst_exit = max(worst_exit, _unlock_guarded(path, request, stats))
 
     if len(files) > 1:
         stats.elapsed = time.monotonic() - start_time
@@ -1453,6 +1531,23 @@ def unlock(
 
     if worst_exit != EXIT_OK:
         raise typer.Exit(code=worst_exit)
+
+
+def _unlock_guarded(path: Path, request: _UnlockRequest, stats: _UnlockStats) -> int:
+    """Unlock one file, turning anything that stops it into that file's exit code.
+
+    One unreadable file or one refused output must not end a batch: the
+    remaining files are still processed and the summary is still printed.
+    """
+    try:
+        return _unlock_one_file(path, request, stats)
+    except UnreadableFileError as exc:
+        _err.print(f"  [red]Could not read {path.name}:[/] {exc}")
+        stats.errors += 1
+        return EXIT_ERROR
+    except typer.Exit as exc:
+        stats.errors += 1
+        return int(exc.exit_code)
 
 
 # ==========================================================================
@@ -1555,19 +1650,14 @@ def _decode_access(path: Path) -> None:
 
     Jet 3 and 4 store the "database password" as a fixed/date-key XOR of the
     plaintext in the header -- it is recovered instantly, no cracking involved.
-    ACE .accdb uses real agile encryption and requires ``decrypt`` instead.
+    ACE .accdb and Money databases use real encryption and need ``decrypt``.
     """
-    header = read_header(path)
-    if header is None or header.engine not in (AccessEngine.JET3, AccessEngine.JET4):
-        _err.print("[yellow]Not a Jet .mdb file (ACE .accdb uses real encryption -- try decrypt).[/]")
+    recovered = _decodable_jet_password(path, _get_gates(path))
+    if recovered is None:
+        _err.print("[yellow]No database password can be decoded from this file's header: none is set, or the database uses real encryption (try `opt advanced decrypt`).[/]")
         raise typer.Exit(code=EXIT_UNSUPPORTED)
-    decode_result = decode_jet_password(header)
-    if decode_result.recovered is not None:
-        _err.print(f"[green]Jet database password recovered:[/] {decode_result.recovered!r}")
-        typer.echo(decode_result.recovered)
-    else:
-        _err.print(f"[yellow]{decode_result.note}[/]")
-        raise typer.Exit(code=EXIT_UNSUPPORTED)
+    _err.print(f"[green]Jet database password recovered:[/] {recovered!r}")
+    typer.echo(recovered)
 
 
 def _decode_ole(path: Path, out: Path | None, *, force: bool) -> None:
@@ -1654,15 +1744,16 @@ def _collide_pst(handler: FormatHandler, path: Path) -> bool:
     return found
 
 
-def _collide_ole(handler: FormatHandler, path: Path) -> bool:
-    """Report collidable OLE verifiers (16/32-bit); return whether any were found.
+def _collide_gates(handler: FormatHandler, path: Path) -> bool:
+    """Report collidable verifiers (16/32-bit) of any container; return whether any were found.
 
-    Legacy .xls 16-bit protection verifiers (sheet, workbook, modify, range,
-    revisions) and .doc 32-bit restrict-editing verifier are collidable.
+    Legacy .xls and OOXML 16-bit protection verifiers (sheet, workbook, modify,
+    range, revisions) and the .doc 32-bit restrict-editing verifier are
+    collidable.
     """
     try:
         gates = handler.gates(path)
-    except (NotImplementedError, LookupError, ValueError):
+    except (NotImplementedError, LookupError):
         return False
     found = False
     for gate in gates:
@@ -1677,11 +1768,11 @@ def _collide_ole(handler: FormatHandler, path: Path) -> bool:
 def adv_collide(path: _InputFile) -> None:
     """Mint a password that satisfies a tiny verifier -- instant, read-only.
 
-    Handles: Outlook PST advisory CRC-32 (mints a 4-byte preimage), legacy .xls
-    16-bit protection verifiers (sheet / workbook / modify / range / revisions),
-    and .doc 32-bit restrict-editing verifier.  Prints each collided password to
-    stdout.  The original password is not recovered -- only a value with the same
-    checksum.
+    Handles: Outlook PST advisory CRC-32 (mints a 4-byte preimage), 16-bit
+    protection verifiers in legacy and OOXML workbooks (sheet / workbook / modify
+    / range / revisions), and the .doc 32-bit restrict-editing verifier.  Prints
+    each collided password to stdout.  The original password is not recovered --
+    only a value with the same checksum.
     """
     result = detect_file(path)
     handler = handler_for(result.container)
@@ -1689,8 +1780,7 @@ def adv_collide(path: _InputFile) -> None:
         _err.print(f"[yellow]No handler for {result.container.value}[/]")
         raise typer.Exit(code=EXIT_UNSUPPORTED)
 
-    # Dispatch to container-specific collision logic.
-    found = _collide_pst(handler, path) if result.container is ContainerKind.PST else _collide_ole(handler, path) if result.container is ContainerKind.OLE_CFB else False
+    found = _collide_pst(handler, path) if result.container is ContainerKind.PST else _collide_gates(handler, path)
     if not found:
         _err.print("[yellow]No collidable verifier found in this file.[/]")
         raise typer.Exit(code=EXIT_NO_HASH)
@@ -1719,21 +1809,41 @@ def adv_bypass(
     password, and ODF body protection.  Digital signatures are left intact unless
     ``--remove-signatures`` is given (opt-in, destructive: it drops the signature's
     integrity/authenticity claim).  Does not attempt open-encryption -- that is
-    ``decrypt``.
+    ``decrypt``.  Exits 0 with no output when there was nothing to strip, 2 when
+    protection is present but could not be removed, 4 when the file is encrypted.
+    """
+    _run_bypass(path, out, remove_signatures=remove_signatures, force=force, done="Bypassed")
+
+
+def _run_bypass(path: Path, out: Path | None, *, remove_signatures: bool, force: bool, done: str) -> None:
+    """Write the stripped copy of ``path``, or say precisely why there is none.
+
+    Shared by ``bypass`` and ``strip``.  A run that changes nothing leaves no
+    output file and never reports success.
     """
     target = out if out is not None else _derive_output(path, "unlocked")
     _guard_output(path, target, force=force)
+    result = detect_file(path)
+    gates = _get_gates(path)
     try:
         changed = bypass_file(path, target, remove_signatures=remove_signatures)
     except (NotImplementedError, LookupError, ValueError) as exc:
+        target.unlink(missing_ok=True)
         _err.print(f"[yellow]{exc}[/]")
         raise typer.Exit(code=EXIT_UNSUPPORTED) from exc
-    if not changed:
-        target.unlink(missing_ok=True)
-        _err.print("[yellow]No protection to strip.[/]")
-        raise typer.Exit(code=EXIT_OK)
-    _err.print(f"[green]Bypassed ->[/] {target}")
-    typer.echo(str(target))
+    if changed:
+        _err.print(f"[green]{done} ->[/] {target}")
+        typer.echo(str(target))
+        return
+    target.unlink(missing_ok=True)
+    if result.encrypted:
+        _err.print("[yellow]Encrypted: a bypass cannot remove a document-open password. Decrypt first with `opt advanced decrypt -p <password>`.[/]")
+        raise typer.Exit(code=EXIT_CRACK_REQUIRED)
+    if _removable(gates):
+        _err.print(f"[yellow]Protection is present but was not removed: {_NOT_REWRITABLE}.[/]")
+        raise typer.Exit(code=EXIT_UNSUPPORTED)
+    _err.print("[yellow]No protection to strip.[/]")
+    raise typer.Exit(code=EXIT_OK)
 
 
 # --- advanced strip ----------------------------------------------------------
@@ -1754,18 +1864,9 @@ def adv_strip(
     be removed without the password is removed, including the digital signature
     integrity claim.  Equivalent to ``bypass --remove-signatures``, but with an
     explicit name for scripts that want the nuclear option.  The input is never
-    modified.
+    modified.  Exit codes are the same as ``bypass``.
     """
-    target = out if out is not None else _derive_output(path, "unlocked")
-    _guard_output(path, target, force=force)
-    try:
-        # remove_signatures=True is the key difference from bypass.
-        bypass_file(path, target, remove_signatures=True)
-    except (NotImplementedError, LookupError, ValueError) as exc:
-        _err.print(f"[yellow]{exc}[/]")
-        raise typer.Exit(code=EXIT_UNSUPPORTED) from exc
-    _err.print(f"[green]Stripped ->[/] {target}")
-    typer.echo(str(target))
+    _run_bypass(path, out, remove_signatures=True, force=force, done="Stripped")
 
 
 # --- advanced decrypt --------------------------------------------------------
@@ -1787,19 +1888,22 @@ def adv_decrypt(
     The built-in defaults (empty string, ``VelvetSweatshop``,
     ``/01Hannes Ruescher/01``) are tried first and silently, then any
     ``-p``/``--password``, then each ``--wordlist`` entry, stopping on the first
-    that opens the file.  On success, run ``opt info`` and ``opt advanced bypass``
-    on the output, which may still carry inner protection.
+    that opens the file.  Also opens XOR-obfuscated legacy documents with their
+    password.  On success, run ``opt info`` and ``opt advanced bypass`` on the
+    output, which may still carry inner protection.
     """
     target = out if out is not None else _derive_output(path, "unlocked")
     _guard_output(path, target, force=force)
+    result = detect_file(path)
+    gates = _get_gates(path)
 
     # Bail early on IRM/RMS -- the content key is held off-file.
-    if _is_unrecoverable(path):
+    if any(g.gate is GateType.IRM and g.recovery is RecoveryClass.NONE for g in gates):
         _err.print("[yellow]Rights-managed (IRM/RMS): the content key is held off-file; not recoverable.[/]")
         raise typer.Exit(code=EXIT_UNRECOVERABLE)
 
-    # Bail if the file is not encrypted -- bypass is the right tool then.
-    if not detect_file(path).encrypted:
+    # Bail if no password opens anything here -- bypass is the right tool then.
+    if not _has_open_password(result, gates):
         _err.print("[yellow]Not encrypted: there is no document-open password to decrypt (try `opt advanced bypass`).[/]")
         raise typer.Exit(code=EXIT_NOT_ENCRYPTED)
 
@@ -2008,7 +2112,7 @@ def adv_verify(
     # Check 5: any remaining protection gates?
     gates = _get_gates(path)
     if gates:
-        tags = _build_tags(gates)
+        tags = _build_tags(gates, result.container, result.product)
         _err.print(f"[green]valid Office document[/] ({result.container.value}): {path} -- {len(gates)} protection gate(s) remaining: {'  '.join(tags)}")
     else:
         _err.print(f"[green]valid Office document[/] ({result.container.value}): {path} -- no encryption, no protection gates")
