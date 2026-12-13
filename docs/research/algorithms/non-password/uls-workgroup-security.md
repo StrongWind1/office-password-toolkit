@@ -74,17 +74,27 @@ flowchart LR
 
 ## MDW File Structure
 
-The `.mdw` workgroup file is a Jet database with a characteristic structure:
+The `.mdw` workgroup file is an ordinary paged Jet database with its own signature. Accounts are rows of the `MSysAccounts` system table and, like the rows of any Jet table, they are spread over as many data pages as the table needs.
 
 | Region | Offset | Description |
 |---|---|---|
 | Signature | 0x04 | `Jet System DB` (13 bytes) — identifies the file as a workgroup database |
-| RC4-obfuscated header | 0x18..0x6E | 90 bytes, key `C7 DA 39 6B` — contains the encoding key at offset 0x3E |
-| Jet version | 0x9C | `4.0` for Jet 4 (Access 2000+); absent/different for Jet 3 |
-| Account section (Jet 4) | 0x15000 | 0x1500 bytes containing the serialised account table |
-| Account section (Jet 3) | 0xE000 | 0x1500 bytes (same size, earlier offset) |
+| Engine version | 0x14 | `0x00` = Jet 3 (Access 95/97, 2048-byte pages); `0x01` = Jet 4 (Access 2000-2003, 4096-byte pages) |
+| RC4-obfuscated header | 0x18 | 90 bytes, key `C7 DA 39 6B` — contains the 4-byte page-encoding key at offset 0x3E |
+| Pages 1..n | page number × page size | Each page is RC4-encrypted with `encoding key XOR page number` (4 bytes, little-endian); a zero encoding key means the pages are stored plain |
 
-The account section contains a linked list of account records. Each record holds the account name, SID (containing the encrypted password and PID), and group membership flags. The section is RC4-encrypted with a 4-byte key derived from the encoding key at header offset 0x3E, combined through a brute-forced XOR search (the toolkit tests candidate keys against a CRC-check sentinel `01 01` at a known offset).
+### Account Enumeration
+
+1. **Find the table definition.** Pages of type `0x02` are table definitions and carry the table's column list. `MSysAccounts` is the table with the columns `FGroup`, `Name`, `Password`, and `SID` (Jet 4 adds `OLDSID`). It is page 6 in every Jet 4 workgroup examined, but the toolkit identifies it by its columns, not by position.
+2. **Collect its data pages.** Every data page (type `0x01`) stores the page number of the table definition that owns it at offset 0x04. A default workgroup has one `MSysAccounts` page (file offset 0x15000 in Jet 4, 0xE000 in Jet 3). A page holds a few dozen accounts, and the engine allocates further pages elsewhere in the file as the workgroup grows: the 153-account lab workgroup uses pages 21, 29, 33, and 41.
+3. **Walk each page's row-offset table.** The row count sits at 0x08 (Jet 3) or 0x0C (Jet 4), followed by one 2-byte entry per row. The low 13 bits are the row's offset. Rows are packed downwards from the end of the page, so a row ends where the previous entry's row starts.
+4. **Apply the two flag bits.** `0x8000 | 0x4000` marks a deleted row. `0x4000` alone marks a row the engine relocated: the slot holds a 4-byte pointer (row number, then a 3-byte page number) to the row's new location, and that location is itself flagged `0x8000` so that a sequential scan does not report the row twice.
+5. **Split the row.** A row starts with its column count and ends with a null mask, preceded by the variable-column count and one offset per variable-length column (1-byte values in Jet 3, 2-byte in Jet 4). `Name`, `SID`, and `Password` are variable-length columns; `FGroup` is a boolean and is stored only as its null-mask bit.
+6. **Cross-check the count.** The table definition records the table's live row count. The toolkit logs a warning when the number of decoded accounts differs from it.
+
+The `Admins` group row is special: its SID is not an obfuscated PID but the 3DES-encrypted workgroup identity described above, starting one byte into the field.
+
+Toolkit versions up to 0.2.0 decrypted only the default `MSysAccounts` page at its fixed offset, so any workgroup that had outgrown that page was truncated.
 
 ## Sources
 
@@ -92,11 +102,14 @@ The account section contains a linked list of account records. Each record holds
 |---|---|
 | `msjet40.dll` disassembly | Original reverse-engineering of the 3DES keys, field layouts, and PID obfuscation |
 | thewd-hub `aspwsupport.cpp` (v1.01) | Independent confirmation of all three decode algorithms; PID recovery algorithm ported from `recoverPID()` |
+| mdbtools `HACKING`, Jackcess `JetFormat` / `TableImpl` | Page, table-definition, and row layout for Jet 3 and Jet 4, including the row-offset flag bits |
 | Lab `.mdw` files (Access 2000, 2003, 2013) | Empirical verification: passwords, WIDs, PIDs confirmed byte-identical to the values entered in Access |
+| Lab workgroup with 123 users and 30 groups (DAO 3.6) | Multi-page enumeration: account names, passwords, and PIDs match the values DAO created and reports |
+| Lab encoded Jet 3 database (DAO 3.6, `dbVersion30`) | Jet 3 page key, table definition, row layout, deleted slots, and relocated rows confirmed against engine output |
 
 ## Known Limitations
 
-- Jet 3 (Access 95/97) support is confirmed against synthetic vectors but has limited real-world corpus coverage — the `.mdw` format changed between Jet 3 and Jet 4
-- The account-section RC4 key recovery uses a brute-force search over the 4-byte encoding key space, guided by a `01 01` CRC sentinel; a corrupted or non-standard `.mdw` may fail this search
+- Jet 3 (Access 95/97): the page, table-definition, and row layout is confirmed against an encoded Jet 3 database written by the Jet engine, and the 16-byte password field against synthetic vectors, but the corpus holds no engine-written Jet 3 workgroup file — the Jet 4 engine can neither create one nor convert a workgroup file down to version 3.0
+- Jet 3 rows of 256 bytes or more use a jump table that is not parsed; `MSysAccounts` rows cannot reach that size
 - Group membership is detected (Admins/Users/Guests) but individual object-level permissions (table/query/form ACLs) are not parsed — the toolkit recovers credentials, not the permission graph
 - PID recovery is exact for standard-length PIDs (4-20 chars) but has not been tested with edge-case lengths outside that range

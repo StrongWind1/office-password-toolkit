@@ -57,6 +57,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Workgroup (`.mdw`) account enumeration read a single data page at a fixed file offset, so only the first ~40 accounts of a larger workgroup were returned (#2). `parse_mdw` now locates the `MSysAccounts` table through its table definition and reads every data page it owns, on both Jet 3 and Jet 4, and warns if the decoded count differs from the row count the table declares. Group membership now comes from the `FGroup` column: the `Admins` group is reported as a group, and `Engine` / `Creator` as users.
 - `_SCHEME_TO_TAG` missing `HashScheme.MSISAM` entry — MSISAM files rendered as `encrypted:open` instead of `encrypted:msisam` in CLI output
 - Operator precedence in `unified_odf_line` — `or` / ternary grouped correctly by accident but was fragile; explicit parentheses added
 - `_resolve_hash` return type narrowed to `_LegacyHashWrapper` but `hashes.new()` returns `hashlib._Hash` for standard algorithms — widened to correct union type
