@@ -910,6 +910,14 @@ def _header_for_profile(raw: bytes, wver: int, profile: _NdbProfile, handle: Bin
         reason = f"the header is {len(raw)} bytes, a {profile.name} header needs {profile.header_size}"
         raise _unreadable(reason)
     ptr = profile.ptr
+    # ROOT.ibFileEof is the size of the store; four pointer-wide fields separate it from BREFNBT
+    # ([MS-PST] Section 2.2.2.5). A file shorter than that has lost its tail: whatever can still
+    # be read from the front, the store as a whole is not what the header describes.
+    file_eof = _read_uint(raw, profile.root_bref_offset - 4 * ptr, ptr)
+    size = handle.seek(0, os.SEEK_END)
+    if size < file_eof:
+        reason = f"the file is {size} bytes but its header records a store of {file_eof} bytes: the file is truncated"
+        raise _unreadable(reason)
     nbt_bid, nbt_ib, bbt_bid, bbt_ib = (_read_uint(raw, profile.root_bref_offset + index * ptr, ptr) for index in range(4))
     header = _NdbHeader(
         profile=profile,

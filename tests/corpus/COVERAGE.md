@@ -1,5 +1,7 @@
 # Corpus coverage — hashcat modules + spec-surface gap analysis
 
+> **Not regenerated.** Every count on this page is the toolkit's own classification of the corpus, taken before its parsers were corrected, and the generator that wrote the page is not in this repository. Rows known to be wrong: the agile sweep is listed as covering CFB chaining (no file uses it; see the name-mismatch section of [MANIFEST.md](MANIFEST.md)); 16 of the PowerPoint RC4 files counted as 56-bit or 128-bit are 40-bit; Word `documentProtection` hashes are counted as the ISO dialect although Word derives them with the `crypt` dialect (28 such hashes are in the corpus, where the table says none); and mode 25300 is counted for 175 files where the current toolkit names it for 120, because the mode loads only SHA-512 ISO verifiers of one shape. Use [INFO.md](INFO.md) for what the current toolkit reports, and `passwords.json` with the tests for ground truth.
+
 Every file in the first-party corpus (4561 files, 0 errors) bucketed against the full spec surface (`[MS-OFFCRYPTO]` / `[MS-*]` / OASIS) and the hashcat-module set from `docs/reference/hashcat-modes.md`. Regenerate with `regen_corpus_docs.py`.
 
 ## Part 1 — hashcat module coverage (700xx / 710xx / 720xx / 730xx / 790xx)
