@@ -1,306 +1,188 @@
-"""Structural verification for the Access Jet/ACE handler.
+"""Access Jet/ACE handler tests on engine-written databases.
 
-There is NO real .mdb/.accdb file in tests/corpus/ and no [MS-ACCESS] spec, so
-every offset the handler uses is UNCONFIRMED community RE. These tests therefore
-verify the handler *structurally*: they plant a synthetic Jet-4 header with a
-known creation-date double and an XOR-masked password field and assert the
-DECODE recovers the planted password, and they graft a real Office-agile
-EncryptionInfo descriptor (borrowed from the OOXML corpus) onto a synthetic ACE
-page 0 to prove the extractor emits the byte-identical $office$*2013 line.
+Each test opens a real ``.mdb`` / ``.accdb`` from ``tests/corpus/``; passwords
+are the ones the samples were created with. A page-0-only file is not a
+database, so nothing here is built from a bare header. The catalog-driven parts
+of the handler (VBA project, linked tables, page encoding, Money files) are
+covered in ``test_access_structure.py``.
 """
 
 from __future__ import annotations
 
-import struct
 from pathlib import Path
 
-import olefile
 import pytest
 
-from office_password_toolkit.crypto import ciphers, ecma376, hashes, vba
+from office_password_toolkit.crypto import ecma376, jet
+from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
 from office_password_toolkit.formats import access
 from office_password_toolkit.formats.access import (
-    ACE_ENGINE_SIGNATURE,
     ENCODING_KEY_SIZE,
     HEADER_PAGE_SIZE,
-    JET3_PASSWORD_SIZE,
-    JET4_PASSWORD_SIZE,
-    JET_ENGINE_SIGNATURE,
     OFFSET_ENCODING_KEY,
-    OFFSET_ENGINE_SIGNATURE,
-    OFFSET_HEADER_DATE,
-    OFFSET_JET_VERSION,
-    OFFSET_PASSWORD,
     AccessHandler,
     _ACE2007_BLOB_OFFSET,
     _ACE2007_ENC_OFFSET,
     _DEFAULT_ENCODING_KEY,
 )
-from office_password_toolkit.formats.base import HandlerNotImplementedError
-from office_password_toolkit.models import GateType, RecoveryClass
+from office_password_toolkit.models import GateType, HashScheme, RecoveryClass
 
 CORPUS = Path(__file__).parent / "corpus"
-# Borrowed files promoted to first-party corpus.
-_ZERO_CLSID = "{00000000-0000-0000-0000-000000000000}"
-_ACE_PASSWORD = "Password1234_"  # the corpus example_password.docx open password
-_ACE_ENCODING_KEY = b"\x11\x22\x33\x44"  # desired real (unmasked) encoding key
-_ACE_ENCODING_KEY_MASKED = bytes(a ^ b for a, b in zip(_ACE_ENCODING_KEY, _DEFAULT_ENCODING_KEY, strict=True))  # on-disk representation (XOR with header mask)
+LAB = CORPUS / "lab"
+
+JET3_PW = LAB / "o2003__mdb-jet3-v30-pw.mdb"  # Access 97 format, password "Jet3Pass_"
+JET3_PLAIN = LAB / "o2003__mdb-jet3-v30-plain.mdb"
+JET4_PW = LAB / "o2003__mdb-jet4-default-pw.mdb"  # Access 2000 format, password "DbOpen1234_"
+JET4_PLAIN = LAB / "o2003__mdb-jet4-default-plain.mdb"
+ACE_RC4 = LAB / "o12.0__accdb-pw.accdb"  # Access 2007, RC4 CryptoAPI
+ACE_AGILE_2010 = LAB / "o2010__accdb_encrypted.accdb"  # Access 2010, agile SHA-1 / AES-128
+ACE_AGILE_2013 = LAB / "o2016__accdb_encrypted.accdb"  # Access 2016, agile SHA-512 / AES-256
+ACE_PLAIN = LAB / "o12.0__accdb-plain.accdb"
+ACE_PASSWORD = "DbOpen1234_"
 
 
-def _build_jet3_header(password: str) -> bytes:
-    """Plant a synthetic Jet-3 page 0: cleartext password under the fixed-key RC4.
-
-    Mirrors the mdbtools model the handler reverses -- the password is written at
-    0x42 as single-byte cp1252, then the whole 0x18 header region is RC4-scrambled
-    with the fixed key 0x6b39dac7.
-    """
-    page = bytearray(HEADER_PAGE_SIZE)
-    page[OFFSET_ENGINE_SIGNATURE : OFFSET_ENGINE_SIGNATURE + len(JET_ENGINE_SIGNATURE)] = JET_ENGINE_SIGNATURE
-    page[OFFSET_JET_VERSION] = 0x00  # Jet 3 (Access 97)
-    field_off = OFFSET_PASSWORD - access._JET_RC4_REGION_START
-    region = bytearray(page[access._JET_RC4_REGION_START : access._JET_RC4_REGION_START + access._JET3_RC4_REGION_LEN])
-    raw = password.encode("cp1252")
-    region[field_off : field_off + len(raw)] = raw
-    page[access._JET_RC4_REGION_START : access._JET_RC4_REGION_START + access._JET3_RC4_REGION_LEN] = access._rc4(access._JET_RC4_KEY, bytes(region))
-    return bytes(page)
+def _open_gates(path: Path) -> list:
+    return [g for g in AccessHandler().gates(path) if g.gate is GateType.OPEN]
 
 
-def _build_jet4_header(password: str, *, date: float = 40179.0, dpb: str | None = None) -> bytes:
-    """Plant a synthetic Jet-4 page 0: XOR-masked password under the fixed-key RC4.
-
-    Mirrors the Jackcess/mdbtools model the handler reverses -- the password is
-    written at 0x42 as UTF-16LE with the creation-date XOR mask applied, the date
-    itself at 0x72, then the whole 128-byte 0x18 header region is RC4-scrambled
-    with the fixed key 0x6b39dac7.
-    """
-    page = bytearray(HEADER_PAGE_SIZE)
-    page[OFFSET_ENGINE_SIGNATURE : OFFSET_ENGINE_SIGNATURE + len(JET_ENGINE_SIGNATURE)] = JET_ENGINE_SIGNATURE
-    page[OFFSET_JET_VERSION] = 0x01  # Jet 4
-    page[OFFSET_HEADER_DATE : OFFSET_HEADER_DATE + 8] = struct.pack("<d", date)
-    mask = struct.pack("<I", int(date) & 0xFFFFFFFF)
-    field = bytearray(JET4_PASSWORD_SIZE)
-    raw = password.encode("utf-16-le")
-    field[: len(raw)] = raw
-    masked = bytes(field[i] ^ mask[i % 4] for i in range(len(field)))
-    page[OFFSET_PASSWORD : OFFSET_PASSWORD + JET4_PASSWORD_SIZE] = masked
-    region = bytes(page[access._JET_RC4_REGION_START : access._JET_RC4_REGION_START + access._JET4_RC4_REGION_LEN])
-    page[access._JET_RC4_REGION_START : access._JET_RC4_REGION_START + access._JET4_RC4_REGION_LEN] = access._rc4(access._JET_RC4_KEY, region)
-    tail = f'\r\nDPB="{dpb}"\r\n'.encode("ascii") if dpb else b""
-    return bytes(page) + tail
-
-
-def _build_ace2010_page(descriptor_xml: bytes, *, encoding_key_masked: bytes = _ACE_ENCODING_KEY_MASKED) -> bytes:
-    """Plant a synthetic ACE 2010+ page 0 with a plaintext agile descriptor."""
-    page = bytearray(HEADER_PAGE_SIZE)
-    page[OFFSET_ENGINE_SIGNATURE : OFFSET_ENGINE_SIGNATURE + len(ACE_ENGINE_SIGNATURE)] = ACE_ENGINE_SIGNATURE
-    page[OFFSET_JET_VERSION] = 0x03  # ACE 2010+
-    page[OFFSET_ENCODING_KEY : OFFSET_ENCODING_KEY + len(encoding_key_masked)] = encoding_key_masked
-    page[0x200 : 0x200 + len(descriptor_xml)] = descriptor_xml
-    return bytes(page)
-
-
-def _build_ace2007_page(*, encoding_key_masked: bytes) -> bytes:
-    """Plant a synthetic ACE 2007 page 0 (version byte 0x02); no agile descriptor."""
-    page = bytearray(HEADER_PAGE_SIZE)
-    page[OFFSET_ENGINE_SIGNATURE : OFFSET_ENGINE_SIGNATURE + len(ACE_ENGINE_SIGNATURE)] = ACE_ENGINE_SIGNATURE
-    page[OFFSET_JET_VERSION] = 0x02  # ACE 2007 (RC4)
-    page[OFFSET_ENCODING_KEY : OFFSET_ENCODING_KEY + len(encoding_key_masked)] = encoding_key_masked
-    return bytes(page)
-
-
-def _encrypt_ace_page(cipher: object, page_number: int, plaintext: bytes) -> bytes:
-    """Inverse of ``access._ace_decrypt_page`` -- CBC-encrypt one page for a round-trip."""
-    page_bytes = page_number.to_bytes(4, "little")
-    block_key = bytes(page_bytes[i] ^ cipher.encoding_key[i] for i in range(ENCODING_KEY_SIZE))
-    iv = ecma376._fit(hashes.digest(cipher.key_data_hash, cipher.key_data_salt + block_key), cipher.block_size)
-    return ciphers.aes_cbc_encrypt(cipher.bulk_key, iv, plaintext)
-
-
-def _build_encrypted_accdb(descriptor_xml: bytes, plaintext_pages: list[bytes]) -> bytes:
-    """Assemble a synthetic encrypted ``.accdb``: plaintext page 0 + CBC-encrypted pages."""
-    info = ecma376.parse_encryption_info(access._AGILE_STREAM_HEADER + descriptor_xml)
-    cipher = access._ace_page_cipher(info, _ACE_PASSWORD, _ACE_ENCODING_KEY)
-    blob = bytearray(_build_ace2010_page(descriptor_xml))
-    for offset, pt in enumerate(plaintext_pages, start=1):
-        blob += _encrypt_ace_page(cipher, offset, pt)
-    return bytes(blob)
-
-
-def _agile_descriptor_from_corpus() -> tuple[bytes, str]:
-    """Return the raw agile EncryptionInfo XML and its $office$*2013 line."""
-    with olefile.OleFileIO(str(CORPUS / "encrypted" / "example_password.docx")) as ole:
-        blob = ole.openstream("EncryptionInfo").read()
-    info = ecma376.parse_encryption_info(blob)
-    return blob[8:].rstrip(b"\x00"), ecma376.office_hash_line(info)
+def _catalog_names(data: bytes) -> set[str]:
+    ace = data[4:19] == access.ACE_ENGINE_SIGNATURE
+    reader = jet.JetFile(data, jet.layout_for(data[jet.VERSION_OFFSET]), key=0 if ace else None)
+    return {entry.name for entry in reader.catalog()}
 
 
 # --- Jet .mdb DECODE ------------------------------------------------------
 
 
-def test_jet3_decode_recovers_planted_password(tmp_path: Path) -> None:
-    path = tmp_path / "planted97.mdb"
-    path.write_bytes(_build_jet3_header("Hunter2"))
+@pytest.mark.parametrize(("path", "password", "era"), [(JET3_PW, "Jet3Pass_", "Jet 3"), (JET4_PW, "DbOpen1234_", "Jet 4")])
+def test_jet_decode_recovers_the_password(path: Path, password: str, era: str) -> None:
     handler = AccessHandler()
-    # The fixed-key RC4 undoes to the exact cleartext password.
     decode = access.decode_jet_password(access.read_header(path))
-    assert decode.recovered == "Hunter2"
-    open_gates = [g for g in handler.gates(path) if g.gate is GateType.OPEN]
-    assert len(open_gates) == 1
-    assert open_gates[0].recovery is RecoveryClass.DECODE
-    assert handler.is_encrypted(path) is False  # Jet obfuscation, not real crypto
+    assert decode.recovered == password
+    (gate,) = _open_gates(path)
+    assert gate.recovery is RecoveryClass.DECODE
+    assert era in gate.where
+    assert password not in gate.note  # the note describes the method, not the secret
+    assert handler.is_encrypted(path) is False  # stored in the header, not real crypto
     assert handler.extract(path) == []
 
 
-def test_jet3_empty_password_has_no_open_gate(tmp_path: Path) -> None:
-    path = tmp_path / "nopass97.mdb"
-    path.write_bytes(_build_jet3_header(""))
-    open_gates = [g for g in AccessHandler().gates(path) if g.gate is GateType.OPEN]
-    assert open_gates == []
+@pytest.mark.parametrize("path", [JET3_PLAIN, JET4_PLAIN])
+def test_jet_empty_password_has_no_open_gate(path: Path) -> None:
+    assert access.decode_jet_password(access.read_header(path)).recovered == ""
+    assert _open_gates(path) == []
 
 
-def test_jet3_decrypt_copies_through_and_checks_password(tmp_path: Path) -> None:
-    src = tmp_path / "planted97.mdb"
-    src.write_bytes(_build_jet3_header("Hunter2"))
-    original = src.read_bytes()
+@pytest.mark.parametrize(("path", "password"), [(JET3_PW, "Jet3Pass_"), (JET4_PW, "DbOpen1234_")])
+def test_jet_decrypt_checks_the_password_and_clears_it(path: Path, password: str, tmp_path: Path) -> None:
+    original = path.read_bytes()
+    page_size = jet.layout_for(original[jet.VERSION_OFFSET]).page_size
     out = tmp_path / "out.mdb"
-    AccessHandler().decrypt(src, out, "Hunter2")
-    assert out.read_bytes() == original
-    assert src.read_bytes() == original  # THE ONE RULE: input untouched
-    with pytest.raises(ValueError, match="does not match"):
-        AccessHandler().decrypt(src, tmp_path / "bad.mdb", "wrong")
+    AccessHandler().decrypt(path, out, password)
+    data = out.read_bytes()
+    assert data[page_size:] == original[page_size:]  # the body was never encrypted
+    assert access.decode_jet_password(access.read_header(out)).recovered == ""
+    assert path.read_bytes() == original  # THE ONE RULE: input untouched
+    with pytest.raises(WrongPasswordError, match="does not match"):
+        AccessHandler().decrypt(path, tmp_path / "bad.mdb", "wrong")
+    assert not (tmp_path / "bad.mdb").exists()
 
 
-def test_jet4_decode_recovers_planted_password(tmp_path: Path) -> None:
-    path = tmp_path / "planted.mdb"
-    path.write_bytes(_build_jet4_header("Secret1"))
-    gates = AccessHandler().gates(path)
-    open_gates = [g for g in gates if g.gate is GateType.OPEN]
-    assert len(open_gates) == 1
-    assert open_gates[0].recovery is RecoveryClass.DECODE
-    # The recovered password rides in the note (there is no hash to emit).
-    assert "Secret1" not in open_gates[0].note  # note describes the method, not the secret
-    # is_encrypted is False: Jet obfuscation is keyless DECODE, not real crypto.
-    assert AccessHandler().is_encrypted(path) is False
-    assert AccessHandler().extract(path) == []
-
-
-def test_jet4_empty_password_has_no_open_gate(tmp_path: Path) -> None:
-    path = tmp_path / "nopass.mdb"
-    path.write_bytes(_build_jet4_header(""))
-    open_gates = [g for g in AccessHandler().gates(path) if g.gate is GateType.OPEN]
-    assert open_gates == []
-
-
-def test_jet4_decrypt_copies_through_and_checks_password(tmp_path: Path) -> None:
-    src = tmp_path / "planted.mdb"
-    src.write_bytes(_build_jet4_header("Secret1"))
-    original = src.read_bytes()
-    # Correct password (the decoded one) -> copy-through; body was already cleartext.
+def test_jet_bypass_removes_the_header_password(tmp_path: Path) -> None:
     out = tmp_path / "out.mdb"
-    AccessHandler().decrypt(src, out, "Secret1")
-    assert out.read_bytes() == original
-    assert src.read_bytes() == original  # THE ONE RULE: input untouched
-    # Wrong password -> ValueError.
-    with pytest.raises(ValueError, match="does not match"):
-        AccessHandler().decrypt(src, tmp_path / "bad.mdb", "wrong")
+    assert AccessHandler().bypass(JET4_PW, out) == 1
+    assert _open_gates(out) == []
+    assert _catalog_names(out.read_bytes()) == _catalog_names(JET4_PW.read_bytes())
 
 
-# --- ACE .accdb agile extract ---------------------------------------------
+def test_jet_bypass_copies_an_unprotected_database(tmp_path: Path) -> None:
+    out = tmp_path / "out.mdb"
+    assert AccessHandler().bypass(JET4_PLAIN, out) == 0
+    assert out.read_bytes() == JET4_PLAIN.read_bytes()
 
 
-def test_ace2010_extract_emits_2013_line(tmp_path: Path) -> None:
-    descriptor, expected_line = _agile_descriptor_from_corpus()
-    path = tmp_path / "planted.accdb"
-    path.write_bytes(_build_ace2010_page(descriptor))
+# --- ACE .accdb open-password encryption ----------------------------------
+
+
+def test_ace_agile_extract_emits_2013_line() -> None:
     handler = AccessHandler()
-    assert handler.is_encrypted(path) is True
-    open_gates = [g for g in handler.gates(path) if g.gate is GateType.OPEN]
-    assert len(open_gates) == 1
-    assert open_gates[0].recovery is RecoveryClass.CRACK
-    assert open_gates[0].hashcat_mode == 9600
-    hashes = handler.extract(path)
-    open_hashes = [h for h in hashes if h.gate is GateType.OPEN]
-    assert len(open_hashes) == 1
-    assert open_hashes[0].hashcat_mode == 9600
-    assert open_hashes[0].value == expected_line
+    assert handler.is_encrypted(ACE_AGILE_2013) is True
+    (gate,) = _open_gates(ACE_AGILE_2013)
+    assert gate.recovery is RecoveryClass.CRACK
+    assert (gate.scheme, gate.hashcat_mode) == (HashScheme.OFFICE_2013, 9600)
+    (extracted,) = [h for h in handler.extract(ACE_AGILE_2013) if h.gate is GateType.OPEN]
+    assert extracted.hashcat_mode == 9600
+    # The line is the one ecma376 emits for the structure stored at 0x299, and that structure verifies the password.
+    page = ACE_AGILE_2013.read_bytes()[:HEADER_PAGE_SIZE]
+    length = int.from_bytes(page[_ACE2007_ENC_OFFSET:_ACE2007_BLOB_OFFSET], "little")
+    info = ecma376.parse_encryption_info(page[_ACE2007_BLOB_OFFSET : _ACE2007_BLOB_OFFSET + length])
+    assert extracted.value == ecma376.office_hash_line(info)
+    assert extracted.value.startswith("$office$*2013*100000*256*16*")
+    assert ecma376.verify_password(info, ACE_PASSWORD)
 
 
-def test_ace2010_decrypt_round_trips(tmp_path: Path) -> None:
-    # Synthetic .accdb: real corpus agile descriptor + two CBC-encrypted data pages.
-    descriptor, _ = _agile_descriptor_from_corpus()
-    page1 = bytes(range(256)) * 16  # 4096 bytes
-    page2 = b"\xa5" * HEADER_PAGE_SIZE
-    src = tmp_path / "enc.accdb"
-    src.write_bytes(_build_encrypted_accdb(descriptor, [page1, page2]))
-    original = src.read_bytes()
+def test_ace_agile_2010_is_labelled_9500() -> None:
+    (gate,) = _open_gates(ACE_AGILE_2010)
+    assert (gate.scheme, gate.hashcat_mode) == (HashScheme.OFFICE_2010, 9500)
+    (extracted,) = AccessHandler().extract(ACE_AGILE_2010)
+    assert (extracted.scheme, extracted.hashcat_mode) == (HashScheme.OFFICE_2010, 9500)
+    assert extracted.value.startswith("$office$*2010*100000*128*16*")
+
+
+@pytest.mark.parametrize("path", [ACE_AGILE_2013, ACE_AGILE_2010, ACE_RC4])
+def test_ace_decrypt_gives_a_readable_database(path: Path, tmp_path: Path) -> None:
+    original = path.read_bytes()
     out = tmp_path / "out.accdb"
-    AccessHandler().decrypt(src, out, _ACE_PASSWORD)
+    AccessHandler().decrypt(path, out, ACE_PASSWORD)
     result = out.read_bytes()
-    # Page 0 has encryption metadata cleared; data pages come back as plaintext.
+    # Page 0 has its encryption metadata cleared; the data pages come back as plaintext.
     assert result[OFFSET_ENCODING_KEY : OFFSET_ENCODING_KEY + ENCODING_KEY_SIZE] == _DEFAULT_ENCODING_KEY
     assert result[_ACE2007_ENC_OFFSET:_ACE2007_BLOB_OFFSET] == b"\x00\x00"
-    assert result[HEADER_PAGE_SIZE : 2 * HEADER_PAGE_SIZE] == page1
-    assert result[2 * HEADER_PAGE_SIZE : 3 * HEADER_PAGE_SIZE] == page2
-    assert src.read_bytes() == original  # THE ONE RULE: input untouched
+    assert len(result) == len(original)
+    assert {"MSysObjects", "MSysACEs", "MSysAccessStorage"} <= _catalog_names(result)
+    assert AccessHandler().is_encrypted(out) is False
+    assert path.read_bytes() == original  # THE ONE RULE: input untouched
 
 
-def test_ace2010_decrypt_wrong_password_raises_and_writes_nothing(tmp_path: Path) -> None:
-    descriptor, _ = _agile_descriptor_from_corpus()
-    src = tmp_path / "enc.accdb"
-    src.write_bytes(_build_encrypted_accdb(descriptor, [b"\x00" * HEADER_PAGE_SIZE]))
+@pytest.mark.parametrize("path", [ACE_AGILE_2013, ACE_RC4])
+def test_ace_decrypt_wrong_password_raises_and_writes_nothing(path: Path, tmp_path: Path) -> None:
     out = tmp_path / "out.accdb"
-    with pytest.raises(ValueError, match="verifier check failed"):
-        AccessHandler().decrypt(src, out, "not-the-password")
+    with pytest.raises(WrongPasswordError, match="verifier check failed"):
+        AccessHandler().decrypt(path, out, "not-the-password")
     assert not out.exists()  # honest failure: no corrupt output left behind
 
 
-def test_ace2007_decrypt_no_enc_info_raises(tmp_path: Path) -> None:
+def test_ace_encoding_key_without_encryption_info_is_unreadable(tmp_path: Path) -> None:
+    data = bytearray(ACE_RC4.read_bytes())
+    data[_ACE2007_ENC_OFFSET:_ACE2007_BLOB_OFFSET] = b"\x00\x00"  # drop the structure, keep the encoding key
     path = tmp_path / "ace2007.accdb"
-    path.write_bytes(_build_ace2007_page(encoding_key_masked=_ACE_ENCODING_KEY_MASKED))
-    with pytest.raises(ValueError, match="no parseable RC4"):
+    path.write_bytes(bytes(data))
+    with pytest.raises(UnreadableFileError, match="no usable encryption structure"):
         AccessHandler().decrypt(path, tmp_path / "out", "pw")
 
 
-# --- ACE 2007 detection: gates() and is_encrypted() must agree -------------
+# --- ACE detection: gates() and is_encrypted() must agree -------------------
 
 
-def test_ace2007_unprotected_has_no_open_gate(tmp_path: Path) -> None:
-    # Blank encoding key -> unprotected. The old bug reported an open gate here.
-    path = tmp_path / "plain.accdb"
-    path.write_bytes(_build_ace2007_page(encoding_key_masked=_DEFAULT_ENCODING_KEY))
+@pytest.mark.parametrize("name", ["o12.0__accdb-plain.accdb", "o2010__accdb_plain.accdb", "o19.0__accdb-empty-v06.accdb"])
+def test_ace_unprotected_has_no_open_gate(name: str) -> None:
     handler = AccessHandler()
-    assert handler.is_encrypted(path) is False
-    assert [g for g in handler.gates(path) if g.gate is GateType.OPEN] == []
+    assert handler.is_encrypted(LAB / name) is False
+    assert _open_gates(LAB / name) == []
 
 
-def test_ace2007_default_encoding_key_is_not_encrypted(tmp_path: Path) -> None:
-    # The default on-disk encoding key (fb8abc4e) unmasks to all-zero = unprotected.
-    # With no EncryptionInfo blob at 0x299, the file is NOT encrypted.
-    path = tmp_path / "default_key.accdb"
-    path.write_bytes(_build_ace2007_page(encoding_key_masked=_DEFAULT_ENCODING_KEY))
-    handler = AccessHandler()
-    assert handler.is_encrypted(path) is False
-    assert [g for g in handler.gates(path) if g.gate is GateType.OPEN] == []
+def test_ace_default_encoding_key_is_not_encrypted() -> None:
+    # An unprotected .accdb stores the header-mask bytes (fb8abc4e) at 0x3E, which unmask to an all-zero key.
+    page = ACE_PLAIN.read_bytes()[:HEADER_PAGE_SIZE]
+    assert page[OFFSET_ENCODING_KEY : OFFSET_ENCODING_KEY + ENCODING_KEY_SIZE] == _DEFAULT_ENCODING_KEY
+    assert access._encoding_key_set(page) is False
+    assert access._encoding_key_set(ACE_RC4.read_bytes()[:HEADER_PAGE_SIZE]) is True
 
 
-# --- VBA project lock -----------------------------------------------------
-
-
-def test_vba_hash_case_emits_mode_110(tmp_path: Path) -> None:
-    # Build a hash-case DPB exactly as the vba unit tests do, then embed it.
-    key = bytes.fromhex("6d61ded4")
-    digest = vba.password_hash("macro", key)
-    structure = vba.build_password_hash_structure(key, digest)
-    dpb = vba.encode_data_encryption(structure, 0xAB, 0xAC)
-    path = tmp_path / "macro.mdb"
-    path.write_bytes(_build_jet4_header("Secret1", dpb=dpb))
-    gates = [g for g in AccessHandler().gates(path) if g.gate is GateType.VBA_PROJECT]
-    assert len(gates) == 1
-    assert gates[0].recovery is RecoveryClass.STRIP
-    assert gates[0].hashcat_mode == 110
-    vba_hashes = [h for h in AccessHandler().extract(path) if h.gate is GateType.VBA_PROJECT]
-    assert len(vba_hashes) == 1
-    assert vba_hashes[0].value == vba.extract_vba_hash(dpb)
+def test_ace_bypass_of_an_encrypted_database_raises(tmp_path: Path) -> None:
+    with pytest.raises(NotImplementedError, match="decrypt the database first"):
+        AccessHandler().bypass(ACE_RC4, tmp_path / "out.accdb")
+    assert not (tmp_path / "out.accdb").exists()
 
 
 # --- Non-Access input degrades cleanly ------------------------------------
@@ -315,19 +197,3 @@ def test_non_access_file_returns_empty(tmp_path: Path) -> None:
     assert handler.extract(path) == []
     with pytest.raises(ValueError, match="not a recognised Access"):
         handler.decrypt(path, tmp_path / "out", "pw")
-
-
-def test_jet_bypass_copies_through(tmp_path: Path) -> None:
-    path = tmp_path / "planted.mdb"
-    data = _build_jet4_header("Secret1")
-    path.write_bytes(data)
-    out = tmp_path / "out.mdb"
-    AccessHandler().bypass(path, out)
-    assert out.read_bytes() == data
-
-
-def test_ace_bypass_raises(tmp_path: Path) -> None:
-    path = tmp_path / "ace.accdb"
-    path.write_bytes(_build_ace2007_page(encoding_key_masked=_ACE_ENCODING_KEY_MASKED))
-    with pytest.raises(HandlerNotImplementedError):
-        AccessHandler().bypass(path, tmp_path / "out.accdb")

@@ -79,7 +79,7 @@ Excel Binary Workbook (`.xlsb`) files carry protection in BIFF12 binary records 
 | Open (Agile SHA-512/AES-256, default) | `CRACK` | 9600 | `opt advanced extract` / `opt advanced decrypt` |
 | Open (non-default agile tuple) | `CRACK` | — | `opt advanced extract --format opt` |
 | Open (OneNote agile) | `CRACK` | 9600 (default) / 9500 / 9400 / 9800 | `opt advanced extract` |
-| Open (Access .accdb 2010+) | `CRACK` | 9600 | `opt advanced extract` / `opt advanced decrypt` |
+| Open (Access .accdb, agile SHA-512 / AES-256 as written by Access 2013+) | `CRACK` | 9600 | `opt advanced extract` / `opt advanced decrypt` |
 | Sheet / Workbook / Modify / Range / Revisions (ISO SHA-512) | `STRIP` | 25300 | `opt advanced bypass` / `opt advanced extract` |
 | Restrict editing (ISO SHA-512) | `STRIP` | 25300 | `opt advanced bypass` / `opt advanced extract` |
 | VBA project lock | `STRIP` | 110 | `opt advanced bypass` / `opt advanced extract` |

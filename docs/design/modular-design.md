@@ -206,7 +206,7 @@ flowchart TD
     E376["ecma376.py\n• Standard KDF (SHA-1×50k)\n• Agile KDF (any hash/cipher)\n• EncryptionInfo parser\n• Package decryptor"]
     RC4["rc4legacy.py\n• RC4+MD5 KDF (40-bit)\n• RC4+SHA-1 CryptoAPI KDF\n• Header parser\n• Stream decryptor"]
     ODF_C["odf.py\n• SHA-1/SHA-256 start key\n• PBKDF2-HMAC-SHA1\n• Blowfish-CFB / AES-CBC / AES-GCM\n• Argon2id\n• Manifest parser"]
-    MSISAM["msisam.py\n• MD5/SHA-1 + RC4 page encryption\n• Microsoft Money 2002+"]
+    MSISAM["msisam.py\n• Header-keyed page decoding (Money 2000/2001)\n• MD5/SHA-1 + RC4 page encryption (Money 2002+)"]
   end
   subgraph PROT["🟡 Protection Verifiers"]
     PROTM["protection.py\n• ISO §2.4.2.4 hash (7 algos)\n• Word 2007 three-stage KDF\n• All carrier elements"]
@@ -238,7 +238,7 @@ flowchart TD
 | `pst.py` | PST CRC-32 | [MS-PST] §5.3 | — (collide/strip, no hashcat) |
 | `pst.py` | PST Body Cipher | [MS-PST] §5.1–2 | — (decode, no hashcat) |
 | `mpp.py` | MPP Props XOR Decode | MPXJ reverse-engineering | — (decode, no hashcat) |
-| `msisam.py` | MSISAM MD5/SHA-1 + RC4 | Jackcess MSISAMCryptCodecHandler | `$msisam$...` (no hashcat mode) |
+| `msisam.py` | MSISAM MD5/SHA-1 + RC4 | Jackcess MSISAMCryptCodecHandler | `$office-msisam$...` (no hashcat mode) |
 | `uls.py` | Jet ULS 3DES Password | Reversed from msjet40.dll | — (decode, no hashcat) |
 | `hashes.py` | MD4 / MD2 | RFC 1320 / RFC 1319 | — (support for ecma376/protection) |
 | `ciphers.py` | RC4, AES, Blowfish, 3DES, RC2, DESX | RFC 6229 / NIST SP 800-38A / draft-ietf-ipsec-ciph-desx-00 | — (primitives for protocol modules) |

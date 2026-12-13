@@ -46,8 +46,8 @@ flowchart LR
     ODF_H["OdfHandler\nodf.py (499L)"]
     ON_H["OneNoteHandler\nonenote.py (412L)"]
     PST_H["OutlookHandler\noutlook.py (743L)"]
-    ACC_H["AccessHandler\naccess.py (932L)"]
-    MDW_H["MdwHandler\nmdw.py (80L)"]
+    ACC_H["AccessHandler\naccess.py (1313L)"]
+    MDW_H["MdwHandler\nmdw.py (89L)"]
   end
   subgraph "Crypto Foundation (crypto/)"
     CIPH["ciphers.py\nAll cipher ops\n(sole cryptography import)"]
@@ -111,7 +111,7 @@ flowchart LR
 | [../research/algorithms/non-password/pst-body-cipher.md](../research/algorithms/non-password/pst-body-cipher.md) | `crypto/pst.py` | `permute_decode()`, `cyclic_decode()` | No hash — DECODE |
 | [../research/algorithms/non-password/irm-rms-encryption.md](../research/algorithms/non-password/irm-rms-encryption.md) | — (not recoverable) | — | RecoveryClass.NONE |
 | [../research/algorithms/non-password/digital-signatures.md](../research/algorithms/non-password/digital-signatures.md) | — (STRIP only) | — | RecoveryClass.STRIP |
-| [../research/algorithms/non-password/access-jet-obfuscation.md](../research/algorithms/non-password/access-jet-obfuscation.md) | `formats/access.py` | Jet 3/4 header XOR decode | No hash — DECODE |
+| [../research/algorithms/non-password/access-jet-obfuscation.md](../research/algorithms/non-password/access-jet-obfuscation.md) | `formats/access.py`, `crypto/jet.py` | Jet 3/4 header password decode, page decoding | No hash — DECODE |
 
 ## Recovery Class Decision Tree
 
@@ -209,20 +209,21 @@ The complete mapping from every gate type to its recovery path:
 | **Crypto protocol** | `crypto/pst.py` | 1063 | CRC-32 + collider + permute/cyclic body ciphers |
 | | `crypto/ecma376.py` | 600 | Standard + agile KDFs, EncryptionInfo parser, decryptor |
 | | `crypto/odf.py` | 609 | PBKDF2 + Blowfish-CFB / AES-256-CBC / Argon2id + AES-GCM, manifest parser |
-| | `crypto/uls.py` | 494 | Jet User-Level Security 3DES password decode + MDW parsing |
+| | `crypto/uls.py` | 403 | Jet User-Level Security 3DES password decode + MDW account parsing |
+| | `crypto/jet.py` | 754 | Jet 3 / Jet 4 / ACE page reader: page decoding, catalog, table definitions, usage maps, rows, long values |
 | | `crypto/rc4legacy.py` | 459 | MD5+RC4 and SHA-1+RC4 KDFs, $oldoffice$ lines |
 | | `crypto/xor.py` | 406 | XOR obfuscation: Method 1/2 verifiers, array, body transform |
 | | `crypto/vba.py` | 344 | DPB/CMG/GC decode, SHA-1 verifier, bypass triple |
 | | `crypto/protection.py` | 307 | ISO protection hash (iterator APPENDED), Word 2007 three-stage |
-| | `crypto/msisam.py` | 188 | MSISAM MD5/SHA-1 + RC4 page encryption (Microsoft Money) |
+| | `crypto/msisam.py` | 322 | MSISAM (Microsoft Money): header-keyed page decoding, MD5/SHA-1 + RC4 page decryption |
 | | `crypto/mpp.py` | 165 | Microsoft Project Props-based XOR password decode |
 | **Formats** | `formats/ole.py` | 2036 | OLE/CFB: FilePass, EncryptionInfo, FibBase, DopBase, SttbfAssoc |
-| | `formats/access.py` | 932 | Access: Jet 3/4 decode, ACE 2007/2010+ agile, VBA extraction |
+| | `formats/access.py` | 1313 | Access: Jet 3/4 password decode and page decoding, ACE RC4 / agile, VBA project and linked tables through the catalog |
 | | `formats/ooxml.py` | 931 | OOXML ZIP: sheetProtection, workbookProtection, documentProtection XML |
 | | `formats/outlook.py` | 743 | PST: HEADER, bCryptMethod, NID_MESSAGE_STORE, PidTagPstPassword |
 | | `formats/odf.py` | 499 | ODF ZIP: manifest.xml parsing, per-stream extraction |
 | | `formats/onenote.py` | 412 | OneNote: FileNode walk, magic-bounded blob, EncryptionInfo carve |
-| | `formats/mdw.py` | 80 | MDW/MDA: Jet workgroup file detection + ULS dispatch |
+| | `formats/mdw.py` | 89 | MDW/MDA: Jet workgroup file detection + ULS dispatch |
 | **Core** | `cli/app.py` | 1532 | Typer CLI: info, unlock, advanced (8 subcommands) |
 | | `detect.py` | 363 | Magic-byte detection, product detection, handler dispatch |
 | | `models.py` | 280 | ContainerKind, GateType, RecoveryClass, Gate, ExtractedHash, DetectResult |

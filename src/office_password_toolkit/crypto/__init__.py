@@ -13,6 +13,7 @@ Protocol modules (format-specific KDFs, verifiers, parsers — import from ``cip
 ``odf`` (PBKDF2 + Blowfish/AES / Argon2id + AES-GCM, OASIS OpenDocument Part 3 Section 3.4),
 ``vba`` (VBA project lock codec + SHA-1 verifier, [MS-OVBA] Sections 2.3.1 / 2.4.3-2.4.4),
 ``pst`` (advisory CRC-32 password + NDB body cipher, [MS-PST] Sections 2.4.3.3 / 5.1-5.3),
+``jet`` (Jet 3/4 and ACE page reader: page decoding, catalog, table definitions, rows, long values),
 ``uls`` (Jet User-Level Security 3DES-EDE2 password decode, reversed from msjet40.dll),
 ``msisam`` (MSISAM MD5/SHA-1 + RC4 page encryption, Microsoft Money 2002+),
 ``mpp`` (Microsoft Project Props-based XOR+permutation password decode).

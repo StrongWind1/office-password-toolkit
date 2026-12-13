@@ -85,6 +85,7 @@ class GateType(StrEnum):
     SIGNATURE = "signature"  # digital signature (not password-recoverable)
     IRM = "irm"  # information rights management (not password-recoverable)
     MAIL_BODY = "mail-body"  # Outlook NDB body cipher (keyless obfuscation)
+    ENCODING = "encoding"  # keyless page encoding of a Jet or Money database (no password involved)
 
 
 class RecoveryClass(StrEnum):
@@ -144,6 +145,7 @@ GATE_DISPLAY_NAMES: Final[dict[GateType, str]] = {
     GateType.SIGNATURE: "Digital signature",
     GateType.IRM: "Rights management (IRM)",
     GateType.MAIL_BODY: "Mail body cipher",
+    GateType.ENCODING: "Page encoding",
 }
 
 
@@ -233,6 +235,7 @@ _GATE_TO_SCHEME: Final[dict[GateType, str]] = {
     GateType.SIGNATURE: "signed",
     GateType.IRM: "rights-managed",
     GateType.MAIL_BODY: "pst-encoded",
+    GateType.ENCODING: "page-encoded",
 }
 
 # Maps HashScheme → short scheme name for the CLI status:scheme output.
@@ -283,7 +286,7 @@ def gate_status(gate: Gate, container: ContainerKind | None = None) -> Status:
     # IRM and signatures are always info/blocked regardless of recovery class.
     if gate.gate is GateType.IRM:
         return Status.BLOCKED
-    if gate.gate in (GateType.SIGNATURE, GateType.MAIL_BODY):
+    if gate.gate in (GateType.SIGNATURE, GateType.MAIL_BODY, GateType.ENCODING):
         return Status.INFO
     # The PST password is a CRC-32 that encrypts nothing: instantly reversible.
     if container is ContainerKind.PST and gate.gate is GateType.OPEN:

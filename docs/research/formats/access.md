@@ -8,10 +8,10 @@ This document therefore separates its content into two tiers: **spec-derived** c
 
 | Extension | Container | Description | Password Protection Applicable? | Notes |
 |---|---|---|---|---|
-| .mdb | Jet 3/4 paged DB | Access 97-2003 Database | Yes — Jet XOR obfuscation (fixed/date key), VBA project lock | Jet 3 = Access 97, Jet 4 = Access 2000-2003. Body NOT encrypted; password is access-control gate only. |
+| .mdb | Jet 3/4 paged DB | Access 97-2003 Database | Yes — database password stored in the header (RC4 mask, plus a date XOR mask on Jet 4), optional keyless page encoding, VBA project lock | Jet 3 = Access 97, Jet 4 = Access 2000-2003. The password does not encrypt the body. An *encoded* database RC4-encrypts every page with a key stored in the header; no password is involved. |
 | .mde | Jet 3/4 paged DB | Access 97-2003 Compiled Database | VBA source code removed (compiled only). Same Jet password as .mdb | VBA source stripped at compile time; only p-code remains. Same container and encryption as .mdb. |
 | .mda | Jet 3/4 paged DB | Access 97-2003 Add-in | Same as .mdb | Same container and encryption as .mdb. |
-| .accdb | ACE paged DB | Access 2007+ Database | Yes — ACE 2007 RC4, ACE 2010+ agile SHA-512/AES-256 (UNCONFIRMED), VBA project lock | ACE engine; no published `[MS-*]` spec for database-open encryption. |
+| .accdb | ACE paged DB | Access 2007+ Database | Yes — RC4 CryptoAPI (Access 2007), agile SHA-1/AES-128 (Access 2010) or SHA-512/AES-256 (Access 2013+), VBA project lock | ACE engine; no published `[MS-*]` spec for database-open encryption. The provider is named by the structure at page-0 offset 0x299. |
 | .accde | ACE paged DB | Access Execute-Only Database | VBA source code removed. Same ACE password as .accdb | Same container and encryption as .accdb. VBA source stripped; only compiled code remains. |
 | .accdt | ACE paged DB | Access Database Template | Same as .accdb | Same container and encryption as .accdb. |
 | .accdr | ACE paged DB | Access Runtime Database | Same as .accdb, opens in runtime mode only | Same container and encryption as .accdb. Restricts UI to runtime mode (no design view). |
@@ -24,14 +24,16 @@ This document therefore separates its content into two tiers: **spec-derived** c
 
 ```mermaid
 graph TD
-  subgraph real ["UNCONFIRMED -- content is ciphertext (community RE only)"]
-    ACE07["Database Password\nACE 2007\nRC4 body encryption\n.accdb"]
-    ACE10["Database Password\nACE 2010+\nAES-256-CBC per-page\n.accdb"]
+  subgraph real ["Content is ciphertext (community RE, confirmed on engine-written files)"]
+    ACE07["Database Password\nACE 2007\nRC4 CryptoAPI body encryption\n.accdb"]
+    ACE10["Database Password\nACE agile (Access 2010+)\nAES-CBC per-page\n.accdb"]
   end
-  subgraph strip_unconfirmed ["UNCONFIRMED -- content is plaintext (community RE only)"]
-    JET3["Database Password\nJet 3 (Access 97)\nFixed-key XOR mask\n.mdb"]
-    JET4["Database Password\nJet 4 (Access 2000-03)\nDate-derived XOR mask\n.mdb"]
+  subgraph strip_unconfirmed ["Keyless -- the secret or the content is recoverable from the file (community RE)"]
+    JET3["Database Password\nJet 3 (Access 97)\nRC4 header mask\n.mdb"]
+    JET4["Database Password\nJet 4 (Access 2000-03)\nRC4 header mask + date XOR mask\n.mdb"]
     ULS["User-Level Security\nJet ULS (.mdw)\n.mdb only"]
+    ENC["Page encoding\nRC4, key in the header\nno password\n.mdb / Money 2000-2001"]
+    LINK["Linked-table password\nMSysObjects.Connect\nstored in clear"]
   end
   subgraph strip_spec ["Strippable Verifier -- spec-derived"]
     VBA_LOCK["VBA Project Lock\nSHA-1 hash\nDPB= obfuscation\n.mdb / .accdb"]
@@ -50,27 +52,27 @@ How to determine which protection scheme an Access file uses:
 flowchart TD
   START(["Open Access file"]) --> EXT{"Extension?"}
 
-  EXT -->|".mdb"| MDB_VER{"Jet version word\nat header offset 0x14?"}
-  MDB_VER -->|"0x00 = Jet 3\n(Access 97)"| JET3_PW{"Password bytes\nat offset ~0x42\nnon-zero after\nfixed-key XOR?"}
-  JET3_PW -->|"No"| JET3_NOPW["No database password\nCheck VBA storage for DPB="]
-  JET3_PW -->|"Yes"| JET3_HAS["UNCONFIRMED: Jet 3\nFixed-key XOR password mask\nBody NOT encrypted"]
+  EXT -->|".mdb"| MDB_VER{"Jet version byte\nat header offset 0x14?\n(key at 0x3E non-zero:\npages are RC4-encoded, no password)"}
+  MDB_VER -->|"0x00 = Jet 3\n(Access 97)"| JET3_PW{"Password field\nat offset 0x42\nnon-zero after the\nRC4 header mask?"}
+  JET3_PW -->|"No"| JET3_NOPW["No database password\nAccess 97 format has no VBA PROJECT stream"]
+  JET3_PW -->|"Yes"| JET3_HAS["Jet 3\nPassword stored under RC4 header mask\nBody not encrypted by it"]
 
-  MDB_VER -->|"0x01 = Jet 4\n(Access 2000-2003)"| JET4_PW{"Password bytes\nat offset ~0x42\nnon-zero after\ndate-key XOR?"}
-  JET4_PW -->|"No"| JET4_NOPW["No database password\nCheck VBA storage for DPB=\nCheck for .mdw ULS"]
-  JET4_PW -->|"Yes"| JET4_HAS["UNCONFIRMED: Jet 4\nDate-derived XOR password mask\nBody NOT encrypted"]
+  MDB_VER -->|"0x01 = Jet 4\n(Access 2000-2003)"| JET4_PW{"Password field\nat offset 0x42\nnon-zero after the\nRC4 and date masks?"}
+  JET4_PW -->|"No"| JET4_NOPW["No database password\nRead the VBA project through the catalog\nCheck for .mdw ULS"]
+  JET4_PW -->|"Yes"| JET4_HAS["Jet 4\nPassword stored under RC4 header mask\nand date-derived XOR mask\nBody not encrypted by it"]
 
-  EXT -->|".accdb / .accde"| ACCDB_CHECK{"Page 0 header:\nEncryptionInfo XML\npresent?"}
-  ACCDB_CHECK -->|"No XML descriptor"| ACE07_CHECK{"RC4-encrypted\nheader signature?"}
-  ACE07_CHECK -->|"Yes"| ACE07["UNCONFIRMED: ACE 2007\nRC4 body encryption"]
-  ACE07_CHECK -->|"No"| ACCDB_NOPW["No database password\nCheck VBA storage for DPB="]
-  ACCDB_CHECK -->|"Yes -- XML with\nAES-256 / SHA-512"| ACE10["UNCONFIRMED: ACE 2010+\nPer-page AES-256-CBC\nStructurally resembles\nECMA-376 agile"]
+  EXT -->|".accdb / .accde"| ACCDB_CHECK{"Encoding key at 0x3E\nnon-zero once the\nheader mask is removed?"}
+  ACCDB_CHECK -->|"Yes"| ACE_VER{"Version words of the\nstructure at 0x299?"}
+  ACE_VER -->|"x.2, fCryptoAPI"| ACE07["ACE RC4 CryptoAPI\n(Access 2007 default)\nRC4 body encryption"]
+  ACCDB_CHECK -->|"No"| ACCDB_NOPW["No database password\nRead the VBA project through the catalog"]
+  ACE_VER -->|"4.4"| ACE10["ACE agile\nSHA-1 / AES-128 (Access 2010)\nSHA-512 / AES-256 (Access 2013+)\nper-page AES-CBC"]
 
   JET3_NOPW --> VBA_CHECK
   JET4_NOPW --> VBA_CHECK
   ACCDB_NOPW --> VBA_CHECK
-  VBA_CHECK{"VBA storage present?\nPROJECT stream has\nDPB= line?"}
-  VBA_CHECK -->|"DPB= found\nwith length > 1-byte\nno-password sentinel"| VBA_LOCKED["VBA Project Lock\nSpec-derived\n[MS-OVBA] section 2.3.1.16"]
-  VBA_CHECK -->|"No DPB= or\nDPB= is no-password"| NO_PROT["No protection detected"]
+  VBA_CHECK{"PROJECT stream reached\nthrough the catalog:\ndecoded CMG= and DPB=?"}
+  VBA_CHECK -->|"CMG non-zero, or\nDPB is not the 1-byte\nno-password sentinel"| VBA_LOCKED["VBA Project Lock\nSpec-derived\n[MS-OVBA] sections 2.3.1.15-16"]
+  VBA_CHECK -->|"CMG is zero and\nDPB is the sentinel,\nor no PROJECT stream"| NO_PROT["No protection detected"]
 ```
 
 ## Container Structure
@@ -81,15 +83,15 @@ Where each gate's data physically lives:
 flowchart LR
   subgraph mdb [".mdb -- Jet Database File"]
     direction TB
-    HDR_MDB["UNCONFIRMED: Page 0 Header\nJet version word (u32 LE @ 0x14)\nPassword field (~offset 0x42)\nCreation date (f64 LE @ 0x72, Jet 4 only)\nXOR mask key"]
-    VBA_MDB["VBA Project Storage\n(OLE/CFB embedded)\nPROJECT stream (INI text)\nDPB= (EncryptedPassword hex)\nCMG= (EncryptedState hex)\nGC= (EncryptedProjectVisibility hex)\nID= ProjectCLSID GUID"]
+    HDR_MDB["Page 0 Header (0x18.. under an RC4 mask)\nJet version byte (0x14)\nCode page (0x3C), page-encoding key (0x3E)\nPassword field (0x42)\nCreation date (f64 LE @ 0x72, Jet 4 only)"]
+    VBA_MDB["VBA Project Storage\n(compound file in MSysAccessObjects rows,\nor MSysAccessStorage rows)\nVBA/VBAProject/PROJECT (INI text)\nDPB= (EncryptedPassword hex)\nCMG= (EncryptedState hex)\nGC= (EncryptedProjectVisibility hex)\nID= ProjectCLSID GUID"]
     ULS_MDB["UNCONFIRMED: User-Level Security\nExternal .mdw file\nPer-user / per-group passwords\nPer-object permissions"]
   end
   subgraph accdb [".accdb -- ACE Database File"]
     direction TB
-    HDR_ACCDB["UNCONFIRMED: Page 0 Header\nACE version word\nEncryptionInfo XML descriptor\n(ACE 2010+: agile-like schema)\nSalt (16B), SpinCount, KeyBits\nencryptedVerifierHashInput (base64)\nencryptedVerifierHashValue (base64)\nencryptedKeyValue (base64)"]
-    BODY_ACCDB["UNCONFIRMED: Pages 1..N\nACE 2007: RC4-encrypted pages\nACE 2010+: AES-256-CBC per 4096B page\nblockKey = encodingKey XOR pageNumber (LE32)"]
-    VBA_ACCDB["VBA Project Storage\n(OLE/CFB embedded)\nPROJECT stream (INI text)\nDPB= (EncryptedPassword hex)\nCMG= (EncryptedState hex)\nGC= (EncryptedProjectVisibility hex)\nID= ProjectCLSID GUID"]
+    HDR_ACCDB["Page 0 Header\nEncoding key (0x3E, under the header mask)\nEncryptionInfo at 0x299 (2-byte length)\nversion x.2: RC4 CryptoAPI\nversion 4.4: agile XML descriptor\nSalt, SpinCount, KeyBits, HashAlgorithm\nencryptedVerifierHashInput / Value\nencryptedKeyValue"]
+    BODY_ACCDB["Pages 1..N\nRC4 CryptoAPI: RC4-encrypted pages\nAgile: AES-CBC per 4096B page\nblockKey = encodingKey XOR pageNumber (LE32)"]
+    VBA_ACCDB["VBA Project Storage\n(MSysAccessStorage rows)\nVBA/VBAProject/PROJECT (INI text)\nDPB= (EncryptedPassword hex)\nCMG= (EncryptedState hex)\nGC= (EncryptedProjectVisibility hex)\nID= ProjectCLSID GUID"]
   end
 ```
 
@@ -103,18 +105,21 @@ Unlike Excel's `VelvetSweatshop` default open password ([MS-OFFCRYPTO] section 2
 
 | | Gate | Location | Algorithm | Spec |
 |---|---|---|---|---|
-| UNCONFIRMED | Database password — Jet 3 | Page 0 header, password field ~offset 0x42 | Fixed-key XOR mask of stored password bytes; body NOT encrypted | OUT-OF-CORPUS (no `[MS-*]` spec) |
-| UNCONFIRMED | Database password — Jet 4 | Page 0 header, password field ~offset 0x42; creation date @ 0x72 | Date-derived XOR mask of stored password bytes; body NOT encrypted | OUT-OF-CORPUS (no `[MS-*]` spec) |
+| Confirmed | Database password — Jet 3 | Page 0 header, password field at 0x42 | Header RC4 mask only; the password is stored, the body is not encrypted by it | OUT-OF-CORPUS (no `[MS-*]` spec) |
+| Confirmed | Database password — Jet 4 | Page 0 header, password field at 0x42; creation date at 0x72 | Header RC4 mask, then date-derived XOR mask; the password is stored, the body is not encrypted by it | OUT-OF-CORPUS (no `[MS-*]` spec) |
 | UNCONFIRMED | User-level security | External `.mdw` workgroup file | Proprietary Jet ULS; retired in Access 2007 | OUT-OF-CORPUS (no `[MS-*]` spec) |
-| Spec | VBA project lock | VBA storage -> `PROJECT` stream `DPB=` | [VBA password](../algorithms/password/vba-project-password.md) SHA-1 | [MS-OVBA] sections 2.3.1.15, 2.3.1.16, 2.4.3, 2.4.4 |
+| Spec | VBA project lock | `MSysAccessObjects` compound file or `MSysAccessStorage` tree -> `VBA/VBAProject/PROJECT`, `CMG=` / `DPB=` | [VBA password](../algorithms/password/vba-project-password.md) SHA-1 | [MS-OVBA] sections 2.3.1.15, 2.3.1.16, 2.4.3, 2.4.4 |
+| Confirmed | Page encoding | Every page after the header; key at header offset 0x3E | RC4 with key XOR page number; no password | OUT-OF-CORPUS (no `[MS-*]` spec) |
+| Confirmed | Linked-table password | `MSysObjects.Connect` (`;PWD=...`) | Stored in clear (single-byte memo in Jet 3, UTF-16LE in Jet 4) | OUT-OF-CORPUS (no `[MS-*]` spec) |
 
 ### .accdb — ACE engine (Access 2007+)
 
 | | Gate | Location | Algorithm | Spec |
 |---|---|---|---|---|
-| UNCONFIRMED | Database password — ACE 2007 | Database header; body encrypted | RC4 keyed by password hash; body encrypted | OUT-OF-CORPUS (no `[MS-*]` spec) |
-| UNCONFIRMED | Database password — ACE 2010+ | Page 0 EncryptionInfo XML; pages 1..N encrypted | AES-256-CBC per 4096B page, SHA-512, spinCount 100000; structurally resembles [ECMA-376 agile](../algorithms/password/ecma376-agile.md) | OUT-OF-CORPUS; structural analogue: [MS-OFFCRYPTO] sections 2.3.4.10-2.3.4.15 |
-| Spec | VBA project lock | VBA storage -> `PROJECT` stream `DPB=` | [VBA password](../algorithms/password/vba-project-password.md) SHA-1 | [MS-OVBA] sections 2.3.1.15, 2.3.1.16, 2.4.3, 2.4.4 |
+| Confirmed | Database password — ACE 2007 | Page 0 `EncryptionInfo` at 0x299 (version x.2); pages 1..N encrypted | RC4 CryptoAPI, 40-bit key by default (hashcat 9800) | OUT-OF-CORPUS; structural analogue: [MS-OFFCRYPTO] section 2.3.5 |
+| Confirmed | Database password — ACE agile (Access 2010+) | Page 0 `EncryptionInfo` at 0x299 (version 4.4); pages 1..N encrypted | AES-CBC per 4096B page; SHA-1 / AES-128 from Access 2010 (hashcat 9500), SHA-512 / AES-256 from Access 2013+ (hashcat 9600), spinCount 100000; see [ECMA-376 agile](../algorithms/password/ecma376-agile.md) | OUT-OF-CORPUS; structural analogue: [MS-OFFCRYPTO] sections 2.3.4.10-2.3.4.15 |
+| Spec | VBA project lock | `MSysAccessStorage` tree -> `VBA/VBAProject/PROJECT`, `CMG=` / `DPB=` | [VBA password](../algorithms/password/vba-project-password.md) SHA-1 | [MS-OVBA] sections 2.3.1.15, 2.3.1.16, 2.4.3, 2.4.4 |
+| Confirmed | Linked-table password | `MSysObjects.Connect` (`;PWD=...`) | Stored in clear (UTF-16LE memo) | OUT-OF-CORPUS (no `[MS-*]` spec) |
 
 ---
 
@@ -276,9 +281,9 @@ To verify a new password against a stored hash:
 
 #### VBA Project Lock (spec-derived)
 
-- **Location (.mdb):** VBA project storage embedded in the database -> `PROJECT` stream (INI-style text file).
-- **Location (.accdb):** VBA project storage embedded in the database -> `PROJECT` stream (INI-style text file).
-- **Gate active when:** `DPB=` line exists with a decoded Data length > 1 (the 1-byte `0x00` sentinel means no password).
+- **Location (Access 2000 format `.mdb`):** the rows of the `MSysAccessObjects` table hold one compound file: row 0 carries its byte length, rows 1..n its bytes. Inside it the stream is `VBA/VBAProject/PROJECT`.
+- **Location (Access 2002-2003 format `.mdb`, `.accdb`):** the `MSysAccessStorage` table is a storage tree, one row per storage or stream (`Id`, `ParentId`, `Name`, `Lv`). The stream is the `Lv` value of `MSysAccessStorage_ROOT/VBA/VBAProject/PROJECT`. Both tables are found through the `MSysObjects` catalog; a `DPB=` string elsewhere in the file (a page left by a dropped table, page slack) is not the live project. An Access 97 format database keeps modules in `MSysModules2` and has no `PROJECT` stream.
+- **Gate active when:** the decoded `CMG=` protection state is non-zero, or the decoded `DPB=` value is anything other than the 1-byte `0x00` no-password sentinel. A project that merely exists, with `CMG` zero and `DPB` the sentinel, is not locked.
 - **Extract:**
   - `ID=` line -> `ProjectCLSID` GUID (needed to derive `ProjKey` for decryption of DPB=/CMG=/GC= values)
   - `DPB=` hex string -> decrypt with Data Decryption ([MS-OVBA] section 2.4.3.3) -> yields either:
@@ -291,35 +296,35 @@ To verify a new password against a stored hash:
 #### Database Password — Jet 3 (UNCONFIRMED, community RE)
 
 - **Location:** Page 0 header, password field at approximately offset 0x42
-- **Gate active when:** password bytes after fixed-key XOR unmask are non-zero
-- **Extract:** XOR-masked password bytes; XOR key is a hardcoded constant
-- **Note:** Database body pages are NOT encrypted; this is an access-control gate only
+- **Gate active when:** the field, after the header RC4 mask is removed, is not all zero
+- **Extract:** the password itself, as text in the database code page named at header offset 0x3C, ending at the first NUL
+- **Note:** The password does not encrypt the body. Body pages are stored in clear unless the database is also encoded (keyless RC4, key at header offset 0x3E)
 
 #### Database Password — Jet 4 (UNCONFIRMED, community RE)
 
 - **Location:** Page 0 header, password field at approximately offset 0x42; creation-date value at header offset 0x72
-- **Gate active when:** password bytes after date-derived XOR unmask are non-zero
-- **Extract:** XOR-masked password bytes; XOR key derived from the 8-byte IEEE 754 double at offset 0x72 (database creation date)
-- **Note:** Database body pages are NOT encrypted; this is an access-control gate only
+- **Gate active when:** the field, after the header RC4 mask and the creation-date XOR mask are removed, is not all zero
+- **Extract:** the password itself (UTF-16LE, ends at the first NUL); the XOR mask is the 8-byte IEEE 754 double at offset 0x72 truncated to a 32-bit integer
+- **Note:** The password does not encrypt the body. Body pages are stored in clear unless the database is also encoded (keyless RC4, key at header offset 0x3E)
 
 #### Database Password — ACE 2007 (UNCONFIRMED, community RE)
 
-- **Location:** Database header region; subsequent pages encrypted
-- **Gate active when:** RC4-encrypted header signature detected
-- **Extract:** Encrypted body; password hash used as RC4 key
+- **Location:** Page-0 offset 0x299 holds a 2-byte length followed by an RC4 CryptoAPI `EncryptionInfo` structure ([MS-OFFCRYPTO] section 2.3.5.1); pages 1..N are encrypted
+- **Gate active when:** the encoding key at 0x3E is non-zero once the header mask is removed, and the structure at 0x299 has version words x.2 with `fCryptoAPI` set and `fAES` clear
+- **Extract:** salt, encrypted verifier and encrypted verifier hash -> `$oldoffice$3` (40-bit key) or `$oldoffice$4` (128-bit key), hashcat 9800
 
 #### Database Password — ACE 2010+ (UNCONFIRMED, community RE)
 
-- **Location:** Page 0 plaintext holds an XML EncryptionInfo descriptor; pages 1..N encrypted with AES-256-CBC
-- **Gate active when:** Page 0 contains an XML EncryptionInfo descriptor with `cipherAlgorithm`, `hashAlgorithm`, `keyBits`, etc.
+- **Location:** Page-0 offset 0x299 holds a 2-byte length followed by an agile `EncryptionInfo` structure (version words 4.4, then the XML descriptor); pages 1..N are encrypted with AES-CBC
+- **Gate active when:** the encoding key at 0x3E is non-zero once the header mask is removed, and the structure at 0x299 has version words 4.4
 - **Extract (from EncryptionInfo XML, structurally resembling [MS-OFFCRYPTO] section 2.3.4.10):**
   - `spinCount` (decimal, typically 100000)
   - `saltSize` (decimal, typically 16)
   - `blockSize` (decimal)
-  - `keyBits` (decimal, typically 256)
-  - `hashSize` (decimal, typically 64 for SHA-512)
+  - `keyBits` (decimal: 128 from Access 2010, 256 from Access 2013 and later)
+  - `hashSize` (decimal: 20 for SHA-1, 64 for SHA-512)
   - `cipherAlgorithm` (string, typically "AES")
-  - `hashAlgorithm` (string, typically "SHA512")
+  - `hashAlgorithm` (string: "SHA1" from Access 2010, "SHA512" from Access 2013 and later)
   - `saltValue` (base64)
   - `encryptedVerifierHashInput` (base64)
   - `encryptedVerifierHashValue` (base64)
@@ -397,13 +402,19 @@ The `ProjectProtectionState`, `ProjectPassword`, and `ProjectVisibilityState` re
 
 **All details in this section are UNCONFIRMED. There is no `[MS-*]` specification for the Jet or ACE database file format.**
 
-**Jet 3 (Access 97, `.mdb`):** Community reverse-engineering (mdbtools, Jackcess) describes the database password as a fixed-key XOR obfuscation applied to a password field stored in header page 0 (approximately offset 0x42). The XOR key is a hardcoded constant. The database body pages are not encrypted; the password field is an access-control gate only. The password can be recovered by reading the header bytes and undoing the fixed XOR mask.
+**Jet 3 (Access 97, `.mdb`):** The header region from 0x18 is masked with RC4 under the fixed key `0x6b39dac7` (mdbtools, Jackcess). Under that mask the 20-byte password field at 0x42 is stored in clear, as text in the database code page named at 0x3C. The password does not encrypt the body.
 
-**Jet 4 (Access 2000-2003, `.mdb`):** Community reverse-engineering describes a similar XOR obfuscation, but with a key derived from the creation-date value stored as an 8-byte IEEE 754 double at header offset 0x72. The database body is again not encrypted.
+**Jet 4 (Access 2000-2003, `.mdb`):** The header region from 0x18 is masked with RC4 under the fixed key `0x6b39dac7`. Under that mask the 40-byte UTF-16LE password field at 0x42 is XORed with a 4-byte mask taken from the creation-date double at 0x72. The password does not encrypt the body. A database without a password stores the mask itself in the field.
 
-**ACE 2007 (`.accdb`):** Community reverse-engineering describes RC4 encryption keyed by a hash of the user-supplied password. Unlike Jet, this is actual body encryption.
+**Encoded Jet databases ("Encode/Decode Database", also applied by the User-Level Security wizard):** every page after the header is RC4-encrypted with the 4-byte key at header offset 0x3E XOR the page number. No password is involved, so any reader that honours the header decodes it. The toolkit reads such a database through decoded pages and writes decoded pages, with the header key cleared, from `bypass` and `decrypt`.
 
-**ACE 2010+ (`.accdb`):** Community reverse-engineering (Jackcess) describes a derivation structurally resembling the ECMA-376 agile encryption scheme documented in [MS-OFFCRYPTO] sections 2.3.4.10-2.3.4.15: SHA-512 key derivation with spinCount 100000, AES-256-CBC body encryption, and a 16-byte salt. The Access-specific deviation is per-4096-byte-page CBC encryption where the block key is computed as `encodingKey XOR pageNumber` (little-endian 32-bit). Page 0 remains plaintext and holds an XML `EncryptionInfo` descriptor with the same schema as the OOXML agile `\EncryptionInfo` stream. If the structural reuse is accurate, the password verifier block would be byte-compatible with the Office 2013 agile verifier ([MS-OFFCRYPTO] section 2.3.4.13), but this is UNCONFIRMED against the actual ACE implementation.
+**Microsoft Money (`.mny`):** a Jet 4 database under the engine name `MSISAM Database`. Pages 1-14 are always RC4-encrypted. Money 2000/2001 derive the key from the header alone, so the file decodes without a password and the database password is stored in the header as in Jet 4. Money 2002 and later derive the key from the password. See [MSISAM encryption](../algorithms/non-password/msisam-encryption.md).
+
+**Linked-table passwords:** a table linked to a password-protected back end caches that password in the `Connect` column of its `MSysObjects` row (`;PWD=...`). The column is a memo: single-byte text in Jet 3, UTF-16LE in Jet 4 and ACE. The toolkit reads it through the catalog rows and parses the `key=value` pairs.
+
+**ACE 2007 (`.accdb`):** An [MS-OFFCRYPTO] RC4 CryptoAPI `EncryptionInfo` structure (version words x.2, `fCryptoAPI` set, 40-bit key by default) sits at page-0 offset 0x299 behind a 2-byte length. Every page after page 0 is RC4-encrypted with a per-page key. Unlike Jet, this is actual body encryption. The provider is chosen by the version words of that structure (Jackcess `OfficeCryptCodecHandler`), so "legacy encryption" selected in a later Access version is handled the same way.
+
+**ACE agile (`.accdb`, Access 2010 and later):** The structure at page-0 offset 0x299 carries version words 4.4 and the same XML `EncryptionInfo` descriptor as the OOXML agile `\EncryptionInfo` stream ([MS-OFFCRYPTO] sections 2.3.4.10-2.3.4.15). Access 2010 writes SHA-1 / AES-128 (hashcat 9500); Access 2013 and later write SHA-512 / AES-256 (hashcat 9600); both use spinCount 100000 and a 16-byte salt. The parameters are read from the descriptor, never assumed from the file-format byte, and a hashcat mode is assigned only for the two tuples hashcat accepts. The Access-specific deviation is per-4096-byte-page CBC encryption where the block key is `encodingKey XOR pageNumber` (little-endian 32-bit). Page 0 stays in clear. Confirmed by decrypting engine-written files and reading the result with mdbtools.
 
 ### Out-of-corpus: user-level security (Jet ULS)
 
