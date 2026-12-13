@@ -1170,26 +1170,28 @@ def _pad(data: bytes) -> bytes:
     return data + bytes(-len(data) % 16)
 
 
-def _agile_package(bits: int, plain: bytes, *, mode: str = "CBC", label: str | None = None, integrity: str = "good") -> tuple[bytes, bytes]:
+def _agile_package(bits: int, plain: bytes, *, mode: str = "CBC", label: str | None = None, integrity: str = "good", salt_size: int = 16) -> tuple[bytes, bytes]:
     """Encrypt ``plain`` per [MS-OFFCRYPTO] 2.3.4.10-2.3.4.15 with an independent AES (password "pw", SHA-512, spinCount 1000).
 
     Returns the ``EncryptionInfo`` and ``EncryptedPackage`` streams. ``mode`` is the
     chaining actually used, ``label`` the cipherChaining value written (they differ only
-    to build a mislabelled file); ``integrity`` is "good", "bad" or "none".
+    to build a mislabelled file); ``integrity`` is "good", "bad" or "none". A salt
+    shorter than the cipher block is padded with 0x36 to form the IV (Section 2.3.4.12).
     """
     spin = 1000
-    salt, key_data_salt, verifier, secret = (os.urandom(size) for size in (16, 16, 16, bits // 8))
+    salt, key_data_salt, verifier, secret = (os.urandom(size) for size in (salt_size, salt_size, 16, bits // 8))
+    iv = salt.ljust(16, b"\x36")[:16]
     spun = _sha512(salt + "pw".encode("utf-16-le"))
     for index in range(spin):
         spun = _sha512(index.to_bytes(4, "little") + spun)
     keys = [_sha512(spun + bytes.fromhex(block_key))[: bits // 8] for block_key in ("fea7d2763b4b9e79", "d7aa0f6d3061344e", "146e0be7abacd0d6")]
     fields = {
         "saltValue": salt,
-        "encryptedVerifierHashInput": _aes(mode, keys[0], salt, verifier),
-        "encryptedVerifierHashValue": _aes(mode, keys[1], salt, _pad(_sha512(verifier))),
-        "encryptedKeyValue": _aes(mode, keys[2], salt, _pad(secret)),
+        "encryptedVerifierHashInput": _aes(mode, keys[0], iv, verifier),
+        "encryptedVerifierHashValue": _aes(mode, keys[1], iv, _pad(_sha512(verifier))),
+        "encryptedKeyValue": _aes(mode, keys[2], iv, _pad(secret)),
     }
-    common = f'saltSize="16" blockSize="16" keyBits="{bits}" hashSize="64" cipherAlgorithm="AES" cipherChaining="{label or "ChainingMode" + mode}" hashAlgorithm="SHA512"'
+    common = f'saltSize="{salt_size}" blockSize="16" keyBits="{bits}" hashSize="64" cipherAlgorithm="AES" cipherChaining="{label or "ChainingMode" + mode}" hashAlgorithm="SHA512"'
     body = b"".join(_aes(mode, secret, _sha512(key_data_salt + (offset // 4096).to_bytes(4, "little"))[:16], _pad(plain[offset : offset + 4096])) for offset in range(0, len(plain), 4096))
     package = len(plain).to_bytes(8, "little") + body
     data_integrity = ""
@@ -1210,6 +1212,17 @@ def _agile_package(bits: int, plain: bytes, *, mode: str = "CBC", label: str | N
 
 
 _PLAIN = b"PK\x03\x04" + bytes(range(256)) * 36  # starts like a ZIP, spans three 4096-byte segments
+
+
+def test_agile_decrypt_with_a_salt_shorter_than_the_block() -> None:
+    """No corpus file has an 8-byte salt (the files named ``salt8`` have 16), so the case is built here."""
+    blob, package = _agile_package(256, _PLAIN, salt_size=8)
+    info = ecma376.parse_encryption_info(blob)
+    assert info.salt_size == 8
+    assert ecma376.hashcat_mode(info) is None  # hashcat's token is a 16-byte salt
+    assert ecma376.verify_password(info, "pw") is True
+    assert ecma376.verify_password(info, "wrong") is False
+    assert ecma376.decrypt_package(info, "pw", package) == _PLAIN
 
 
 @pytest.mark.parametrize("bits", [128, 192, 256])

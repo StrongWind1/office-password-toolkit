@@ -1868,3 +1868,36 @@ def test_decrypt_reports_a_verified_password_but_does_not_decrypt(tmp_path: Path
         handler.decrypt(PLAIN_2013, out, ONE_PASSWORD)
     assert "CORRECT" not in str(plain.value)
     assert not out.exists()
+
+
+# ==========================================================================
+# A store shorter than its header records
+# ==========================================================================
+
+
+@pytest.mark.parametrize("keep", [0.5, 0.9], ids=["half", "nine-tenths"])
+def test_truncated_store_is_unreadable_and_never_rewritten(tmp_path: Path, keep: float) -> None:
+    """The front of a truncated store still holds the password, so it used to be "unlocked" into another truncated file."""
+    source = (CORPUS / "protected" / "pst-backup-2003.pst").read_bytes()
+    recorded = struct.unpack_from("<Q", source, 184)[0]  # ROOT.ibFileEof of a Unicode store
+    assert recorded == len(source)
+    path = tmp_path / "cut.pst"
+    path.write_bytes(source[: int(len(source) * keep)])
+    handler = OutlookHandler()
+    with pytest.raises(UnreadableFileError, match="truncated"):
+        handler.gates(path)
+    out = tmp_path / "out.pst"
+    with pytest.raises(UnreadableFileError, match="truncated"):
+        handler.bypass(path, out)
+    assert not out.exists()
+
+    result = CliRunner().invoke(cli.app, ["unlock", str(path), "-o", str(out)])
+    assert result.exit_code != 0
+    assert "truncated" in " ".join(result.stderr.split())
+    assert not out.exists()
+
+
+def test_bytes_after_the_recorded_end_do_not_make_a_store_unreadable(tmp_path: Path) -> None:
+    path = tmp_path / "padded.pst"
+    path.write_bytes((CORPUS / "protected" / "pst-backup-2003.pst").read_bytes() + bytes(4096))
+    assert [gate.gate for gate in OutlookHandler().gates(path)] == [gate.gate for gate in OutlookHandler().gates(CORPUS / "protected" / "pst-backup-2003.pst")]

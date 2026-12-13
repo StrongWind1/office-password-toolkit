@@ -57,6 +57,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Outlook stores shorter than the size their header records are reported as truncated and are never rewritten. `unlock` used to read the password from the intact front of such a file and write another truncated store as a success.
+- `tests/corpus/passwords.json`: six entries named files that were never in the corpus, 27 gave a password for a file or a lock that holds none, and `encrypted/58616.xlsx` listed a password that does not open it (it opens with the built-in one). 145 files that hold a password had no entry. Every open password is now checked against its file by `tests/test_corpus_ground_truth.py`.
+- `tests/corpus/INFO.md` is regenerated from the corrected parsers by `tools/regen_corpus_docs.py` and says that it is tool output, not ground truth. `tests/corpus/MANIFEST.md` lists the file names that do not match their content: 3120 files of the agile sweep (none uses CFB chaining, an 8-byte salt or AES-192), 16 PowerPoint files named 56- or 128-bit that are 40-bit, eight ODF 1.4 files named `odf12` / `odf13`, and 50 files under `protected/` that carry no protection.
 - OOXML packages: protection parts are found through `[Content_Types].xml` and the relationships, not by fixed part names, so renamed workbooks, macro sheets, chart sheets and dialog sheets are read. A part that is not well-formed XML is reported as unreadable instead of as a part with no protection.
 - `.xlsb`: sheet, workbook, range and file-sharing protection stored in the legacy BIFF12 records is found and removed; only the ISO records were read before.
 - A protection element is a gate only while its own switch is on (`sheet`, `lockStructure` / `lockWindows` / `lockRevision`, `w:enforcement`, the BIFF12 lock flags). Switched-off elements are no longer reported or rewritten; a password hash left on one is listed by `advanced detail`.
