@@ -170,7 +170,6 @@ def test_decrypt_wrong_password_raises(tmp_path: Path) -> None:
     [
         "encrypted/50833.xls",
         "encrypted/rc4cryptoapi_password.doc",
-        "encrypted/rc4cryptoapi_password.ppt",
         "encrypted/xor_password_123456789012345.xls",
     ],
 )

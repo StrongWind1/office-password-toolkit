@@ -21,7 +21,8 @@ Design decisions worth stating up front:
   an Open gate by :meth:`OleHandler.gates`.
 * **The input file is never modified.** ``bypass`` and ``decrypt`` copy the input
   to the caller-supplied output and edit only the copy (``olefile`` ``write_stream``
-  performs same-size stream overwrites in place).
+  performs same-size stream overwrites in place). An edit that resizes, adds or
+  deletes a stream is written as a rebuilt compound file (``formats/cfb.py``).
 
 The wire layouts and hash-line grammars are ported from the [MS-OFFCRYPTO],
 [MS-DOC], [MS-XLS] and [MS-PPT] specs; the concrete stream/record offsets were
@@ -30,9 +31,13 @@ cross-checked byte-for-byte against ``office2john`` and ``msoffcrypto-tool``.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import itertools
 import logging
 import shutil
 import struct
+import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast
 
@@ -46,7 +51,8 @@ from office_password_toolkit.constants import (
 from office_password_toolkit.crypto import ecma376, rc4legacy, vba, xor
 from office_password_toolkit.crypto import mpp as mpp_crypto
 from office_password_toolkit.crypto.rc4legacy import Rc4Scheme, Rc4StreamParams
-from office_password_toolkit.errors import WrongPasswordError
+from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
+from office_password_toolkit.formats import cfb
 from office_password_toolkit.formats.base import FormatHandler, HandlerNotImplementedError
 from office_password_toolkit.models import (
     ContainerKind,
@@ -58,6 +64,7 @@ from office_password_toolkit.models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -69,11 +76,12 @@ _WORD_DOCUMENT: Final = "WordDocument"  # [MS-DOC] main stream (holds the FIB)
 _WORKBOOK_STREAMS: Final = ("Workbook", "Book")  # [MS-XLS] BIFF8 / older BIFF stream
 _PPT_DOCUMENT: Final = "PowerPoint Document"  # [MS-PPT] presentation stream
 _CURRENT_USER: Final = "Current User"  # [MS-PPT] edit-chain entry point
-_SIGNATURES: Final = "_signatures"  # legacy digital-signature stream
-
-# Storages that host an embedded VBA project ([MS-OVBA]); the PROJECT stream we
-# want is a child of one of these (or of any storage that also carries a "dir").
-_VBA_STORAGES: Final = ("Macros", "_VBA_PROJECT_CUR", "VBA")
+_SIGNATURES: Final = "_signatures"  # CryptoAPI digital-signature stream ([MS-OFFCRYPTO] Section 2.5.1)
+_XML_SIGNATURES: Final = "_xmlsignatures"  # XML digital-signature storage ([MS-OFFCRYPTO] Section 2.5.2)
+_PPT_PICTURES: Final = "Pictures"  # [MS-PPT] Section 2.1.3: the OfficeArt delay stream holding the images
+_PPT_ENCRYPTED_SUMMARY: Final = "EncryptedSummary"  # [MS-PPT] Section 2.1.6: encrypted property-set streams
+_DATA_SPACES: Final = "\x06DataSpaces"  # [MS-OFFCRYPTO] Section 2.1: data-space storage
+_DRM_CONTENT: Final = "\x09DRMContent"  # [MS-OFFCRYPTO] Section 2.2.10: rights-managed binary document
 
 # --- Encryption version words ([MS-OFFCRYPTO] Section 2.1.4 / 2.3.5.1) ---------
 _VERSION_MINOR_EXTENSIBLE: Final = 0x0003  # extensible/IRM -- not password-recoverable
@@ -158,8 +166,51 @@ _CURRENTUSER_HEADER_TOKEN_OFFSET: Final = 12  # offset of headerToken in Current
 _CURRENTUSER_TOKEN_PLAIN: Final = 0xE391C05F  # headerToken value for an unencrypted document
 _RT_CSTRING: Final = 0x0FBA  # RecordHeader.recType for a CString atom ([MS-PPT] Section 2.13.24)
 _MODIFY_PASSWORD_INSTANCE: Final = 0x003  # ModifyPasswordAtom rh.recInstance ([MS-PPT] Section 2.4.7)
-_PPT_RECVER_CONTAINER: Final = 0xF  # rh.recVer that marks a record whose body is more records
-_PPT_MODIFY_MAX_LEN: Final = 510  # ModifyPasswordAtom rh.recLen MUST be <= 510
+_RT_DOCUMENT: Final = 0x03E8  # DocumentContainer ([MS-PPT] Section 2.4.1)
+_RT_LIST: Final = 0x07D0  # DocInfoListContainer ([MS-PPT] Section 2.4.4)
+_RT_PROGTAGS: Final = 0x1388  # DocProgTagsContainer ([MS-PPT] Section 2.4.23.1)
+_RT_PROGBINARYTAG: Final = 0x138A  # DocProgBinaryTagContainer ([MS-PPT] Section 2.4.23.3)
+_RT_BINARYTAGDATABLOB: Final = 0x138B  # second record of a binary tag extension pair
+_RT_VBAINFO: Final = 0x03FF  # VBAInfoContainer ([MS-PPT] Section 2.4.10)
+_RT_VBAINFOATOM: Final = 0x0400  # VBAInfoAtom ([MS-PPT] Section 2.4.11)
+_RT_EXTERNALOLEOBJECTSTG: Final = 0x1011  # VbaProjectStg / ExOleObjStg ([MS-PPT] Section 2.10.40)
+_PPT10_TAG_NAME: Final = "___PPT10"  # tagName of the PP10DocBinaryTagExtension ([MS-PPT] Section 2.4.23.6)
+_STG_COMPRESSED_INSTANCE: Final = 0x001  # VbaProjectStgCompressedAtom rh.recInstance ([MS-PPT] Section 2.10.42)
+_STG_SIZE_FIELD_LEN: Final = 4  # VbaProjectStgCompressedAtom.decompressedSize
+_VBAINFOATOM_LEN: Final = 12  # persistIdRef(4) + fHasMacros(4) + version(4)
+_USEREDITATOM_BODY_LEN: Final = 0x1C  # the fixed fields that precede encryptSessionPersistIdRef
+_USEREDIT_LAST_EDIT_OFFSET: Final = 8  # offsetLastEdit inside the UserEditAtom body; docPersistIdRef follows the two offsets
+_USEREDIT_DIRECTORY_OFFSET: Final = 12  # offsetPersistDirectory inside the UserEditAtom body
+_USEREDIT_ENCRYPT_REF_OFFSET: Final = 28  # encryptSessionPersistIdRef inside the UserEditAtom body
+_PERSIST_ID_MASK: Final = 0xFFFFF  # PersistDirectoryEntry.persistId is the low 20 bits
+_PERSIST_COUNT_SHIFT: Final = 20  # PersistDirectoryEntry.cPersist is the high 12 bits
+_PERSIST_COUNT_MAX: Final = 0xFFF
+_PPT_SECOND_BLOCK_PERSIST_ID: Final = 1  # the persist object whose key is derived from block number 1
+# A VBA project storage is deflated inside the stream; refuse to inflate past this size.
+_PPT_VBA_MAX_INFLATED: Final = 256 * 1024 * 1024
+
+# --- OfficeArt blip records in the Pictures stream ([MS-ODRAW] Section 2.2.23) ---
+_OFFICEART_FBSE: Final = 0xF007  # OfficeArtFBSE: a store entry that may embed a blip
+_BLIP_UID_LEN: Final = 16  # rgbUid1 / rgbUid2
+_BLIP_METAFILE_HEADER_LEN: Final = 34  # OfficeArtMetafileHeader ([MS-ODRAW] Section 2.2.31)
+_BLIP_TAG_LEN: Final = 1  # the tag byte of the bitmap blip records
+# recType -> (recInstance with one UID, length of the field that follows the UIDs). A set low
+# bit in recInstance (JPEG: either of two bases) means a second UID is present.
+_BLIP_LAYOUT: Final[dict[int, tuple[tuple[int, ...], int]]] = {
+    0xF01A: ((0x3D4,), _BLIP_METAFILE_HEADER_LEN),  # OfficeArtBlipEMF
+    0xF01B: ((0x216,), _BLIP_METAFILE_HEADER_LEN),  # OfficeArtBlipWMF
+    0xF01C: ((0x542,), _BLIP_METAFILE_HEADER_LEN),  # OfficeArtBlipPICT
+    0xF01D: ((0x46A, 0x6E2), _BLIP_TAG_LEN),  # OfficeArtBlipJPEG (RGB, CMYK)
+    0xF02A: ((0x46A, 0x6E2), _BLIP_TAG_LEN),  # OfficeArtBlipJPEG, alternate record type
+    0xF01E: ((0x6E0,), _BLIP_TAG_LEN),  # OfficeArtBlipPNG
+    0xF01F: ((0x7A8,), _BLIP_TAG_LEN),  # OfficeArtBlipDIB
+    0xF029: ((0x6E4,), _BLIP_TAG_LEN),  # OfficeArtBlipTIFF
+}
+
+# --- RC4 CryptoAPI encrypted summary stream ([MS-OFFCRYPTO] Section 2.3.5.3 / 2.3.5.4) ---
+_SUMMARY_HEADER_LEN: Final = 8  # StreamDescriptorArrayOffset(4) + StreamDescriptorArraySize(4)
+_SUMMARY_DESCRIPTOR_FIXED_LEN: Final = 16  # StreamOffset(4) StreamSize(4) Block(2) NameSize(1) flags(1) Reserved2(4)
+_SUMMARY_FLAG_STREAM: Final = 0x01  # fStream: the encrypted data is a stream, not a storage
 
 # --- Legacy RC4 scheme version words -------------------------------------------
 _RC4_MD5_VERSION: Final = (1, 1)  # (vMajor, vMinor) for RC4+MD5 ([MS-OFFCRYPTO] Section 2.3.6.1)
@@ -169,7 +220,6 @@ _ENC_VERSION_LEN: Final = 4  # EncryptionVersionInfo: vMajor(u16) + vMinor(u16)
 _U16_LEN: Final = 2  # width of a 16-bit field (wEncryptionType, a verifier)
 _XOR_FILEPASS_LEN: Final = 6  # wEncryptionType(2) + XorKey(2) + verifier(2)
 _XOR_ARRAY_SLOTS: Final = 16  # the obfuscation array is always 16 bytes ([MS-OFFCRYPTO] Section 2.3.7.2)
-_MIN_VBA_PATH_DEPTH: Final = 2  # PROJECT stream must be nested under a VBA storage
 _RC4_MD5_HEADER_LEN: Final = 48  # salt(16) + encVerifier(16) + encVerifierHash(16)
 
 # --- Hashcat oldoffice version digits ------------------------------------------
@@ -197,7 +247,6 @@ _XLS_BLOCK_SIZE: Final = 1024
 _SECOND_BLOCK_LEN: Final = 32
 _DOC_SECOND_BLOCK_OFFSET: Final = 512
 _XLS_SECOND_BLOCK_OFFSET: Final = 1024
-_PPT_SECOND_BLOCK_OFFSET: Final = 0
 
 # Exceptions raised by olefile / struct while parsing hostile input. Caught
 # everywhere detection must degrade rather than crash.
@@ -812,121 +861,309 @@ def _strip_xls_verifiers(workbook: bytes) -> bytes | None:
 # --- PowerPoint parsing ([MS-PPT] Section 2.1.2) -------------------------------
 
 
-def _ppt_offset_to_current_edit(current_user: bytes) -> int | None:
-    """Read ``offsetToCurrentEdit`` from the CurrentUserAtom."""
+@contextlib.contextmanager
+def _reading(what: str) -> Generator[None]:
+    """Report a parse failure inside ``what`` as an unreadable file.
+
+    Without this, a structure that cannot be followed would surface as a generic
+    parse error and be taken for "nothing found".
+    """
+    try:
+        yield
+    except _PARSE_ERRORS as exc:
+        msg = f"{what} cannot be parsed: {exc}"
+        raise UnreadableFileError(msg) from exc
+
+
+@dataclass(frozen=True)
+class _PptRecord:
+    """One record located in a buffer by its RecordHeader ([MS-PPT] Section 2.3.1)."""
+
+    offset: int
+    rec_ver: int
+    rec_instance: int
+    rec_type: int
+    rec_len: int
+
+    @property
+    def body(self) -> int:
+        """Offset of the first byte after the 8-byte header."""
+        return self.offset + _PPT_RH_LEN
+
+    @property
+    def end(self) -> int:
+        """Offset one past the last byte of the record."""
+        return self.body + self.rec_len
+
+
+def _ppt_record_at(data: bytes, offset: int, limit: int) -> _PptRecord:
+    """Parse the RecordHeader at ``offset``; the whole record must end at or before ``limit``."""
+    if offset < 0 or offset + _PPT_RH_LEN > limit:
+        msg = f"PowerPoint record header at offset {offset} lies outside its container"
+        raise UnreadableFileError(msg)
+    ver_instance, rec_type, rec_len = struct.unpack_from("<HHI", data, offset)
+    record = _PptRecord(offset=offset, rec_ver=ver_instance & 0xF, rec_instance=ver_instance >> 4, rec_type=rec_type, rec_len=rec_len)
+    if record.end > limit:
+        msg = f"PowerPoint record 0x{rec_type:04X} at offset {offset} runs past the end of its container"
+        raise UnreadableFileError(msg)
+    return record
+
+
+def _ppt_children(data: bytes, parent: _PptRecord) -> list[_PptRecord]:
+    """Return the records that make up the body of the container ``parent``."""
+    children: list[_PptRecord] = []
+    pos = parent.body
+    while pos + _PPT_RH_LEN <= parent.end:
+        child = _ppt_record_at(data, pos, parent.end)
+        children.append(child)
+        pos = child.end
+    return children
+
+
+def _ppt_child(data: bytes, parent: _PptRecord | None, rec_type: int) -> _PptRecord | None:
+    """Return the first direct child of ``parent`` whose recType is ``rec_type``, or ``None``."""
+    if parent is None:
+        return None
+    return next((child for child in _ppt_children(data, parent) if child.rec_type == rec_type), None)
+
+
+def _ppt_streams(ole: olefile.OleFileIO) -> tuple[bytes, bytes]:
+    """Read the ``Current User`` and ``PowerPoint Document`` streams every presentation must have."""
+    current_user = _read_stream(ole, _CURRENT_USER)
+    ppt = _read_stream(ole, _PPT_DOCUMENT)
+    if current_user is None or ppt is None:
+        msg = "presentation has no readable Current User / PowerPoint Document stream pair"
+        raise UnreadableFileError(msg)
+    return current_user, ppt
+
+
+def _ppt_offset_to_current_edit(current_user: bytes) -> int:
+    """Read ``offsetToCurrentEdit`` from the CurrentUserAtom ([MS-PPT] Section 2.3.2)."""
     if len(current_user) < _CURRENTUSER_EDIT_OFFSET + 4:
-        return None
-    return struct.unpack_from("<I", current_user, _CURRENTUSER_EDIT_OFFSET)[0]
-
-
-def _ppt_parse_rh(data: bytes, offset: int) -> tuple[int, int] | None:
-    """Parse a PowerPoint RecordHeader at ``offset`` -> ``(recType, recLen)``."""
-    if offset < 0 or offset + _PPT_RH_LEN > len(data):
-        return None
-    rec_type = int(struct.unpack_from("<H", data, offset + 2)[0])
-    rec_len = int(struct.unpack_from("<I", data, offset + 4)[0])
-    return rec_type, rec_len
+        msg = "Current User stream is too short to hold a CurrentUserAtom"
+        raise UnreadableFileError(msg)
+    return int(struct.unpack_from("<I", current_user, _CURRENTUSER_EDIT_OFFSET)[0])
 
 
 @dataclass(frozen=True)
 class _UserEdit:
-    """The UserEditAtom fields needed to find the encryption container ([MS-PPT] Section 2.3.3)."""
+    """The UserEditAtom fields that locate a user edit's records ([MS-PPT] Section 2.3.3)."""
 
-    rec_len: int
+    offset: int
     offset_last_edit: int
     offset_persist_directory: int
+    doc_persist_id_ref: int
     encrypt_session_persist_id_ref: int | None
 
 
-def _ppt_parse_user_edit(ppt: bytes, offset: int) -> _UserEdit | None:
+def _ppt_parse_user_edit(ppt: bytes, offset: int) -> _UserEdit:
     """Parse the UserEditAtom at ``offset`` in the PowerPoint Document stream."""
-    header = _ppt_parse_rh(ppt, offset)
-    if header is None or header[0] != _RT_USEREDITATOM:
-        return None
-    _, rec_len = header
-    base = offset + _PPT_RH_LEN
-    if base + 0x1C > len(ppt):
-        return None
-    offset_last_edit = struct.unpack_from("<I", ppt, base + 8)[0]
-    offset_persist_directory = struct.unpack_from("<I", ppt, base + 12)[0]
+    record = _ppt_record_at(ppt, offset, len(ppt))
+    if record.rec_type != _RT_USEREDITATOM or record.rec_len < _USEREDITATOM_BODY_LEN:
+        msg = f"no UserEditAtom at offset {offset} of the PowerPoint Document stream"
+        raise UnreadableFileError(msg)
+    last_edit, directory, doc_ref = struct.unpack_from("<III", ppt, record.body + _USEREDIT_LAST_EDIT_OFFSET)
     enc_ref: int | None = None
-    if rec_len == _USEREDITATOM_ENCRYPTED_LEN and base + 0x20 <= len(ppt):
-        enc_ref = int(struct.unpack_from("<I", ppt, base + 28)[0])
-    return _UserEdit(rec_len=rec_len, offset_last_edit=offset_last_edit, offset_persist_directory=offset_persist_directory, encrypt_session_persist_id_ref=enc_ref)
+    if record.rec_len >= _USEREDITATOM_ENCRYPTED_LEN:
+        # A PersistIdRef of zero is the null reference ([MS-PPT] Section 2.2.21).
+        enc_ref = int(struct.unpack_from("<I", ppt, record.body + _USEREDIT_ENCRYPT_REF_OFFSET)[0]) or None
+    return _UserEdit(offset=offset, offset_last_edit=int(last_edit), offset_persist_directory=int(directory), doc_persist_id_ref=int(doc_ref), encrypt_session_persist_id_ref=enc_ref)
 
 
-def _ppt_persist_entries(ppt: bytes, directory_offset: int) -> dict[int, int]:
-    """Parse one PersistDirectoryAtom into a ``{persistId: streamOffset}`` map."""
-    header = _ppt_parse_rh(ppt, directory_offset)
-    if header is None or header[0] != _RT_PERSISTDIRECTORYATOM:
-        return {}
-    _, rec_len = header
-    entries: dict[int, int] = {}
-    pos = directory_offset + _PPT_RH_LEN
-    end = min(pos + rec_len, len(ppt))
-    while pos + 4 <= end:
-        packed = struct.unpack_from("<I", ppt, pos)[0]
+def _ppt_persist_slots(ppt: bytes, directory_offset: int) -> list[tuple[int, int]]:
+    """Return ``(persistId, position of its stream-offset field)`` for one PersistDirectoryAtom.
+
+    The atom is a sequence of PersistDirectoryEntry runs ([MS-PPT] Section 2.3.5): a
+    packed ``persistId``/``cPersist`` word followed by ``cPersist`` stream offsets.
+    """
+    record = _ppt_record_at(ppt, directory_offset, len(ppt))
+    if record.rec_type != _RT_PERSISTDIRECTORYATOM:
+        msg = f"no PersistDirectoryAtom at offset {directory_offset} of the PowerPoint Document stream"
+        raise UnreadableFileError(msg)
+    slots: list[tuple[int, int]] = []
+    pos = record.body
+    while pos + 4 <= record.end:
+        packed = int(struct.unpack_from("<I", ppt, pos)[0])
+        first_id = packed & _PERSIST_ID_MASK
+        count = packed >> _PERSIST_COUNT_SHIFT
         pos += 4
-        persist_id = packed & 0xFFFFF
-        c_persist = (packed >> 20) & 0xFFF
-        for i in range(c_persist):
-            if pos + 4 > end:
-                break
-            entries[persist_id + i] = struct.unpack_from("<I", ppt, pos)[0]
-            pos += 4
-    return entries
+        slots.extend((first_id + index, pos + 4 * index) for index in range(count))
+        pos += 4 * count
+    if pos != record.end:
+        msg = f"PersistDirectoryAtom at offset {directory_offset} holds a truncated PersistDirectoryEntry"
+        raise UnreadableFileError(msg)
+    return slots
 
 
 @dataclass(frozen=True)
 class _PptEditChain:
-    """The merged persist-object directory plus the active encryption reference."""
+    """Every user edit of a presentation, newest first, and the merged persist object directory."""
 
+    edits: tuple[_UserEdit, ...]
     directory: dict[int, int]
-    encrypt_session_persist_id_ref: int | None
-    current_edit_offset: int
+
+    @property
+    def current_edit_offset(self) -> int:
+        """Stream offset of the most recent UserEditAtom."""
+        return self.edits[0].offset
+
+    @property
+    def doc_persist_id_ref(self) -> int:
+        """Persist object identifier of the live DocumentContainer."""
+        return self.edits[0].doc_persist_id_ref
+
+    @property
+    def encrypt_session_persist_id_ref(self) -> int | None:
+        """Persist object identifier of the CryptSession10Container, or ``None`` when not encrypted."""
+        return self.edits[0].encrypt_session_persist_id_ref
 
 
-def _ppt_build_chain(current_user: bytes, ppt: bytes) -> _PptEditChain | None:
-    """Walk the UserEditAtom chain to build the persist directory ([MS-PPT] Section 2.1.2)."""
-    start = _ppt_offset_to_current_edit(current_user)
-    if start is None:
-        return None
+def _ppt_build_chain(current_user: bytes, ppt: bytes) -> _PptEditChain:
+    """Walk the UserEditAtom chain and build the persist object directory ([MS-PPT] Section 2.1.2, Part 1)."""
+    offset = _ppt_offset_to_current_edit(current_user)
     edits: list[_UserEdit] = []
-    offset = start
     seen: set[int] = set()
     while offset not in seen:
         seen.add(offset)
         edit = _ppt_parse_user_edit(ppt, offset)
-        if edit is None:
-            break
         edits.append(edit)
         if edit.offset_last_edit == 0:
             break
         offset = edit.offset_last_edit
-    if not edits:
-        return None
+    else:
+        msg = "UserEditAtom chain of the PowerPoint Document stream loops back on itself"
+        raise UnreadableFileError(msg)
     # Merge oldest-first so newer PersistDirectoryAtoms override older offsets.
     directory: dict[int, int] = {}
     for edit in reversed(edits):
-        directory.update(_ppt_persist_entries(ppt, edit.offset_persist_directory))
-    return _PptEditChain(directory=directory, encrypt_session_persist_id_ref=edits[0].encrypt_session_persist_id_ref, current_edit_offset=start)
+        for persist_id, position in _ppt_persist_slots(ppt, edit.offset_persist_directory):
+            directory[persist_id] = int(struct.unpack_from("<I", ppt, position)[0])
+    return _PptEditChain(edits=tuple(edits), directory=directory)
+
+
+def _ppt_second_block(ppt: bytes, chain: _PptEditChain) -> bytes:
+    """Return the 32 ciphertext bytes hashcat checks with the block-1 key, or ``b""``.
+
+    A persist object is encrypted with the key for block number = its persist object
+    identifier ([MS-PPT] Section 2.3.7), so the bytes that decrypt under block 1 are the
+    start of persist object 1, wherever the directory places it. The field is left out
+    when that object is absent, is the encryption container itself, or has fewer than 32
+    bytes before the next record the directory or the edit chain locates.
+    """
+    offset = chain.directory.get(_PPT_SECOND_BLOCK_PERSIST_ID)
+    if offset is None or chain.encrypt_session_persist_id_ref == _PPT_SECOND_BLOCK_PERSIST_ID:
+        return b""
+    boundaries = [*chain.directory.values(), len(ppt)]
+    for edit in chain.edits:
+        boundaries += [edit.offset, edit.offset_persist_directory]
+    limit = min((boundary for boundary in boundaries if boundary > offset), default=offset)
+    if offset + _SECOND_BLOCK_LEN > limit:
+        return b""
+    return ppt[offset : offset + _SECOND_BLOCK_LEN]
 
 
 def _ppt_open(current_user: bytes, ppt: bytes) -> _Rc4Open | None:
-    """Extract the PowerPoint RC4-CryptoAPI document-open descriptor."""
+    """Extract the PowerPoint RC4-CryptoAPI document-open descriptor, or ``None`` when not encrypted.
+
+    The CryptSession10Container is the persist object the current UserEditAtom names in
+    ``encryptSessionPersistIdRef`` ([MS-PPT] Section 2.3.7); its header is stored in clear.
+    """
     chain = _ppt_build_chain(current_user, ppt)
-    if chain is None or chain.encrypt_session_persist_id_ref is None:
+    reference = chain.encrypt_session_persist_id_ref
+    if reference is None:
         return None
-    container_offset = chain.directory.get(chain.encrypt_session_persist_id_ref)
+    container_offset = chain.directory.get(reference)
     if container_offset is None:
-        return None
-    header = _ppt_parse_rh(ppt, container_offset)
-    if header is None or header[0] != _RT_CRYPTSESSION10CONTAINER:
-        return None
-    _, rec_len = header
-    payload = ppt[container_offset + _PPT_RH_LEN : container_offset + _PPT_RH_LEN + rec_len]
-    second = ppt[_PPT_SECOND_BLOCK_OFFSET : _PPT_SECOND_BLOCK_OFFSET + _SECOND_BLOCK_LEN]
-    return _rc4_open_from_cryptoapi(payload, second)
+        msg = f"encryptSessionPersistIdRef names persist object {reference}, which is not in the persist directory"
+        raise UnreadableFileError(msg)
+    container = _ppt_record_at(ppt, container_offset, len(ppt))
+    if container.rec_type != _RT_CRYPTSESSION10CONTAINER:
+        msg = f"persist object {reference} is not a CryptSession10Container"
+        raise UnreadableFileError(msg)
+    open_info = _rc4_open_from_cryptoapi(ppt[container.body : container.end], _ppt_second_block(ppt, chain))
+    if open_info is None:
+        msg = "CryptSession10Container does not hold an RC4 CryptoAPI encryption header"
+        raise UnreadableFileError(msg)
+    return open_info
+
+
+def _ppt_document_container(ppt: bytes, chain: _PptEditChain) -> _PptRecord:
+    """Return the live DocumentContainer, located through ``docPersistIdRef`` ([MS-PPT] Section 2.1.2, Part 2)."""
+    offset = chain.directory.get(chain.doc_persist_id_ref)
+    if offset is None:
+        msg = f"docPersistIdRef names persist object {chain.doc_persist_id_ref}, which is not in the persist directory"
+        raise UnreadableFileError(msg)
+    document = _ppt_record_at(ppt, offset, len(ppt))
+    if document.rec_type != _RT_DOCUMENT:
+        msg = f"the document persist object holds record 0x{document.rec_type:04X}, not a DocumentContainer"
+        raise UnreadableFileError(msg)
+    return document
+
+
+# --- PowerPoint stream edits ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _PptSplice:
+    """A byte range of the PowerPoint Document stream to replace.
+
+    ``ancestors`` are the header offsets of every container record that encloses the
+    range; their ``recLen`` changes with the size of the range.
+    """
+
+    start: int
+    end: int
+    replacement: bytes = b""
+    ancestors: tuple[int, ...] = ()
+
+    @property
+    def delta(self) -> int:
+        """How many bytes the stream grows (negative: shrinks)."""
+        return len(self.replacement) - (self.end - self.start)
+
+    def moved(self, offset: int) -> int:
+        """Map a stream offset at or after the end of the range to its new place."""
+        return offset + self.delta if offset >= self.end else offset
+
+
+def _ppt_offset_fields(ppt: bytes, chain: _PptEditChain) -> list[int]:
+    """Return the position of every field in the stream that holds an absolute stream offset.
+
+    These are ``offsetLastEdit`` and ``offsetPersistDirectory`` of each UserEditAtom and
+    every PersistOffsetEntry of each PersistDirectoryAtom ([MS-PPT] Section 2.3.3-2.3.6).
+    """
+    fields: list[int] = []
+    for edit in chain.edits:
+        body = edit.offset + _PPT_RH_LEN
+        if edit.offset_last_edit:
+            fields.append(body + _USEREDIT_LAST_EDIT_OFFSET)
+        fields.append(body + _USEREDIT_DIRECTORY_OFFSET)
+        fields.extend(position for _, position in _ppt_persist_slots(ppt, edit.offset_persist_directory))
+    return fields
+
+
+def _ppt_splice(current_user: bytes, ppt: bytes, change: _PptSplice) -> tuple[bytes, bytes]:
+    """Replace one byte range and return the new ``(Current User, PowerPoint Document)`` streams.
+
+    Records after the range move, so every absolute offset that points past it is
+    re-pointed: the offset fields inside the stream, and ``offsetToCurrentEdit`` in the
+    CurrentUserAtom. The ``recLen`` of each enclosing container is adjusted by the size
+    change.
+    """
+    chain = _ppt_build_chain(current_user, ppt)
+    out = bytearray(ppt[: change.start] + change.replacement + ppt[change.end :])
+    for position in _ppt_offset_fields(ppt, chain):
+        value = int(struct.unpack_from("<I", ppt, position)[0])
+        if change.start <= position < change.end or change.start < value < change.end:
+            msg = "a persist directory offset points into the record being rewritten"
+            raise UnreadableFileError(msg)
+        struct.pack_into("<I", out, change.moved(position), change.moved(value))
+    for header in change.ancestors:
+        rec_len = int(struct.unpack_from("<I", out, header + 4)[0])
+        struct.pack_into("<I", out, header + 4, rec_len + change.delta)
+    user = bytearray(current_user)
+    struct.pack_into("<I", user, _CURRENTUSER_EDIT_OFFSET, change.moved(chain.current_edit_offset))
+    return bytes(user), bytes(out)
 
 
 # --- PowerPoint ModifyPasswordAtom ([MS-PPT] Section 2.4.7) --------------------
@@ -934,163 +1171,409 @@ def _ppt_open(current_user: bytes, ppt: bytes) -> _Rc4Open | None:
 
 @dataclass(frozen=True)
 class _PptModifyPassword:
-    """A located ModifyPasswordAtom: its body offset, byte length and cleartext value."""
+    """A located ModifyPasswordAtom: where it sits, its body length and its cleartext value.
 
-    body_offset: int
+    ``ancestors`` are the header offsets of the containers that enclose the atom, from
+    the DocumentContainer down to the BinaryTagDataBlob.
+    """
+
+    offset: int
     length: int
     password: str
+    ancestors: tuple[int, ...]
 
 
-def _ppt_find_modify_password(ppt: bytes) -> _PptModifyPassword | None:
-    """Find the ModifyPasswordAtom by walking the record tree ([MS-PPT] Section 2.4.7).
+def _ppt10_data_blob(ppt: bytes, tag: _PptRecord) -> _PptRecord | None:
+    """Return the BinaryTagDataBlob of ``tag`` when it is the PP10DocBinaryTagExtension pair.
 
-    The atom is a ``RT_CString`` (0x0FBA) with ``recInstance=0x003`` whose body is the
-    modify password as a ``PrintableUnicodeString`` (UTF-16LE, no terminator). It lives
-    inside a ``PP10DocBinaryTagExtension`` off the ``DocumentContainer``; rather than
-    hard-code that path we recurse into every container (``recVer=0xF``) and match the
-    atom directly. Returns ``None`` when the stream carries no modify password.
+    A DocProgBinaryTagContainer holds a tagName CString followed by its data blob; the
+    extension is identified by the tag name ``___PPT10`` ([MS-PPT] Section 2.4.23.4).
     """
-    return _ppt_scan_modify_password(ppt, 0, len(ppt))
+    children = _ppt_children(ppt, tag)
+    name = next((child for child in children if child.rec_type == _RT_CSTRING and child.rec_instance == 0), None)
+    blob = next((child for child in children if child.rec_type == _RT_BINARYTAGDATABLOB), None)
+    if name is None or blob is None:
+        return None
+    if ppt[name.body : name.end].decode("utf-16-le", errors="replace") != _PPT10_TAG_NAME:
+        return None
+    return blob
 
 
-def _ppt_scan_modify_password(ppt: bytes, start: int, end: int) -> _PptModifyPassword | None:
-    """Recursively scan ``ppt[start:end]`` for the ModifyPasswordAtom."""
-    pos = start
-    while pos + _PPT_RH_LEN <= end:
-        ver_inst = struct.unpack_from("<H", ppt, pos)[0]
-        rec_type = struct.unpack_from("<H", ppt, pos + 2)[0]
-        rec_len = struct.unpack_from("<I", ppt, pos + 4)[0]
-        body = pos + _PPT_RH_LEN
-        if body + rec_len > end:
-            return None  # truncated record -- stop scanning this level
-        rec_ver = ver_inst & 0x0F
-        rec_instance = ver_inst >> 4
-        if rec_type == _RT_CSTRING and rec_instance == _MODIFY_PASSWORD_INSTANCE and rec_len <= _PPT_MODIFY_MAX_LEN:
-            password = ppt[body : body + rec_len].decode("utf-16-le", errors="replace")
-            return _PptModifyPassword(body_offset=body, length=rec_len, password=password)
-        if rec_ver == _PPT_RECVER_CONTAINER:
-            nested = _ppt_scan_modify_password(ppt, body, body + rec_len)
-            if nested is not None:
-                return nested
-        pos = body + rec_len
+def _ppt_find_modify_password(ppt: bytes, chain: _PptEditChain) -> _PptModifyPassword | None:
+    """Locate the ModifyPasswordAtom of the live document ([MS-PPT] Section 2.4.7).
+
+    The atom is a ``RT_CString`` with ``recInstance=0x003``, but so are the LocationAtom
+    of a hyperlink and the ClipboardNameAtom of an embedded object; only its position
+    identifies it. It is a direct child of the PP10DocBinaryTagExtension data blob,
+    reached by the exact path ``DocumentContainer -> DocInfoListContainer ->
+    DocProgTagsContainer -> DocProgBinaryTagContainer -> BinaryTagDataBlob``. Returns
+    ``None`` when the document has no modify password.
+    """
+    document = _ppt_document_container(ppt, chain)
+    doc_info = _ppt_child(ppt, document, _RT_LIST)
+    prog_tags = _ppt_child(ppt, doc_info, _RT_PROGTAGS)
+    if doc_info is None or prog_tags is None:
+        return None
+    for tag in _ppt_children(ppt, prog_tags):
+        blob = _ppt10_data_blob(ppt, tag) if tag.rec_type == _RT_PROGBINARYTAG else None
+        if blob is None:
+            continue
+        for atom in _ppt_children(ppt, blob):
+            if atom.rec_type == _RT_CSTRING and atom.rec_instance == _MODIFY_PASSWORD_INSTANCE:
+                password = ppt[atom.body : atom.end].decode("utf-16-le", errors="replace")
+                ancestors = (document.offset, doc_info.offset, prog_tags.offset, tag.offset, blob.offset)
+                return _PptModifyPassword(offset=atom.offset, length=atom.rec_len, password=password, ancestors=ancestors)
     return None
 
 
-def _ppt_strip_modify_password(ppt: bytes, atom: _PptModifyPassword) -> bytes:
-    """Blank a ModifyPasswordAtom body in place (same-size), clearing the password.
+def _ppt_strip_modify_password(current_user: bytes, ppt: bytes, atom: _PptModifyPassword) -> tuple[bytes, bytes]:
+    """Delete the ModifyPasswordAtom and return the new ``(Current User, PowerPoint Document)`` streams.
 
-    olefile can only overwrite a stream with one of identical length, so the atom cannot
-    be deleted; zeroing the ``modifyPassword`` bytes turns it into an empty password,
-    which lifts the "password to modify" prompt. Deleting the record outright would need
-    a resizing CFB rewrite (out of scope for the in-place writer).
+    The record is removed outright, which is the state PowerPoint writes for a document
+    without a modify password; the enclosing containers shrink by its size.
     """
-    data = bytearray(ppt)
-    data[atom.body_offset : atom.body_offset + atom.length] = bytes(atom.length)
-    return bytes(data)
+    change = _PptSplice(start=atom.offset, end=atom.offset + _PPT_RH_LEN + atom.length, ancestors=atom.ancestors)
+    return _ppt_splice(current_user, ppt, change)
+
+
+# --- PowerPoint VBA project storage ([MS-PPT] Section 2.4.11 / 2.10.40) --------
+
+
+def _ppt_vba_storage(ppt: bytes, chain: _PptEditChain) -> _PptRecord | None:
+    """Locate the VbaProjectStg record of the live document, or ``None`` when it has no VBA project.
+
+    PowerPoint keeps the project storage as a top-level record of the PowerPoint Document
+    stream, not as a compound-file storage. The path is ``DocumentContainer ->
+    DocInfoListContainer -> VBAInfoContainer -> VBAInfoAtom``, whose ``persistIdRef`` is
+    looked up in the persist object directory.
+    """
+    document = _ppt_document_container(ppt, chain)
+    vba_info = _ppt_child(ppt, _ppt_child(ppt, document, _RT_LIST), _RT_VBAINFO)
+    atom = _ppt_child(ppt, vba_info, _RT_VBAINFOATOM)
+    if atom is None:
+        return None
+    if atom.rec_len < _VBAINFOATOM_LEN:
+        msg = "VBAInfoAtom is shorter than its fixed fields"
+        raise UnreadableFileError(msg)
+    persist_id = int(struct.unpack_from("<I", ppt, atom.body)[0])
+    if persist_id == 0:
+        return None  # null reference: the document declares no project storage
+    offset = chain.directory.get(persist_id)
+    if offset is None:
+        msg = f"VBAInfoAtom names persist object {persist_id}, which is not in the persist directory"
+        raise UnreadableFileError(msg)
+    storage = _ppt_record_at(ppt, offset, len(ppt))
+    if storage.rec_type != _RT_EXTERNALOLEOBJECTSTG:
+        msg = f"persist object {persist_id} holds record 0x{storage.rec_type:04X}, not a VbaProjectStg"
+        raise UnreadableFileError(msg)
+    return storage
+
+
+def _ppt_vba_storage_bytes(ppt: bytes, storage: _PptRecord) -> bytes:
+    """Return the compound file held by a VbaProjectStg record, inflating the compressed form.
+
+    ``recInstance`` 0 is the storage verbatim; 1 is a 4-byte ``decompressedSize`` followed
+    by a zlib stream ([MS-PPT] Section 2.10.41 / 2.10.42).
+    """
+    body = ppt[storage.body : storage.end]
+    if storage.rec_instance != _STG_COMPRESSED_INSTANCE:
+        return body
+    if len(body) < _STG_SIZE_FIELD_LEN:
+        msg = "VbaProjectStgCompressedAtom is shorter than its decompressedSize field"
+        raise UnreadableFileError(msg)
+    inflater = zlib.decompressobj()
+    try:
+        raw = inflater.decompress(body[_STG_SIZE_FIELD_LEN:], _PPT_VBA_MAX_INFLATED)
+    except zlib.error as exc:
+        msg = f"VbaProjectStg storage does not inflate: {exc}"
+        raise UnreadableFileError(msg) from exc
+    if inflater.unconsumed_tail:
+        msg = f"VbaProjectStg storage inflates past the {_PPT_VBA_MAX_INFLATED}-byte limit"
+        raise UnreadableFileError(msg)
+    if not inflater.eof:
+        msg = "VbaProjectStg storage is a truncated zlib stream"
+        raise UnreadableFileError(msg)
+    return raw
+
+
+def _ppt_pack_vba_storage(storage: _PptRecord, compound_file: bytes) -> bytes:
+    """Serialise ``compound_file`` as a VbaProjectStg record of the same form as ``storage``."""
+    body = compound_file
+    if storage.rec_instance == _STG_COMPRESSED_INSTANCE:
+        body = struct.pack("<I", len(compound_file)) + zlib.compress(compound_file)
+    return struct.pack("<HHI", (storage.rec_instance << 4) | storage.rec_ver, storage.rec_type, len(body)) + body
 
 
 # --- VBA project lock ([MS-OVBA] Section 2.3.1) --------------------------------
 
-
-def _find_project_stream(ole: olefile.OleFileIO) -> list[str] | None:
-    """Locate the PROJECT stream path of an embedded VBA project, if any."""
-    for entry in ole.listdir(streams=True, storages=False):
-        if entry and entry[-1].upper() == "PROJECT" and len(entry) >= _MIN_VBA_PATH_DEPTH:
-            return list(entry)
-    return None
+_VBA_PROJECT_STREAM: Final = "PROJECT"  # ProjectProperties text stream ([MS-OVBA] Section 2.3.1)
+_VBA_STORAGE: Final = "VBA"  # storage holding the dir stream and the modules ([MS-OVBA] Section 2.3.4)
+_VBA_HASHCAT_MODE: Final = 110  # sha1($pass.$salt)
 
 
-def _project_dpb(project_text: str) -> str | None:
-    """Return the ``DPB`` value (uppercase hex) from a PROJECT INI stream."""
-    for raw in project_text.splitlines():
-        line = raw.strip()
-        if line.upper().startswith("DPB="):
-            return line[4:].strip().strip('"')
-    return None
+@dataclass(frozen=True)
+class _VbaProject:
+    """A VBA project found in a document: where it is, its PROJECT stream and its decoded lock.
 
-
-def _vba_dpb(ole: olefile.OleFileIO) -> str | None:
-    """Return the raw DPB hex value from an embedded VBA project, or ``None``."""
-    project_path = _find_project_stream(ole)
-    if project_path is None:
-        return None
-    raw = _read_stream(ole, project_path)
-    if raw is None:
-        return None
-    return _project_dpb(raw.decode("latin-1", errors="replace"))
-
-
-def _vba_hash_line(ole: olefile.OleFileIO) -> str | None:
-    """Return the hashcat -m 110 line for a hash-protected VBA project, or ``None``."""
-    dpb = _vba_dpb(ole)
-    if dpb is None:
-        return None
-    try:
-        return vba.extract_vba_hash(dpb)
-    except (ValueError, struct.error, IndexError):
-        return None
-
-
-# The classic same-size bypass renames DPB= to DPx= so the VBE cannot find the password
-# state and opens the project unprotected ([MS-OVBA]; vba-project-password.md Section 8).
-_DPB_KEY: Final = "DPB="
-_DPX_KEY: Final = "DPx="
-_CMG_KEY: Final = "CMG="
-_CMG_CLEAR_STATE: Final = b"\x00\x00\x00\x00"  # ProjectProtectionState with no bits set
-
-
-def _clear_vba_protection(project_raw: bytes) -> bytes | None:
-    """Return a same-length PROJECT stream with the VBA project lock cleared, or ``None``.
-
-    Two edits, both length-preserving so ``olefile.write_stream`` can store them in place:
-
-    * ``CMG`` -- decode the ProjectProtectionState, clear every protection bit, and re-encode
-      with the ORIGINAL seed and ProjKey (:func:`vba.decode_data_encryption` /
-      :func:`vba.encode_data_encryption`), which reproduces the exact hex length.
-    * ``DPB`` -- rename the key to ``DPx`` so the password state is ignored ([MS-OVBA]
-      Section 2.3.1.16). The macro source is never encrypted, so this opens it unprotected.
-
-    Returns ``None`` when the stream carries no ``CMG``/``DPB`` protection lines.
+    ``path`` is the compound-file path of the PROJECT stream, or ``None`` when the
+    project storage is held inside a PowerPoint record instead of the compound file.
     """
-    text = project_raw.decode("latin-1")
-    out_lines: list[str] = []
-    changed = False
-    for line in text.splitlines(keepends=True):
-        stripped = line.strip()
-        upper = stripped.upper()
-        if upper.startswith(_CMG_KEY):
-            rebuilt = _rewrite_cmg_line(line)
-            out_lines.append(rebuilt)
-            changed = changed or rebuilt != line
-        elif upper.startswith(_DPB_KEY):
-            out_lines.append(line[: line.upper().index(_DPB_KEY)] + _DPX_KEY + line.split("=", 1)[1])
-            changed = True
-        else:
-            out_lines.append(line)
-    if not changed:
-        return None
-    result = "".join(out_lines).encode("latin-1")
-    if len(result) != len(project_raw):
-        return None  # refuse to emit a different-size stream (the in-place writer needs same size)
-    return result
+
+    where: str
+    stream: bytes
+    protection: vba.ProjectProtection
+    path: str | None = None
 
 
-def _rewrite_cmg_line(line: str) -> str:
-    """Re-encode a ``CMG=`` line with all protection bits cleared, preserving its length."""
-    prefix_len = line.upper().index(_CMG_KEY) + len(_CMG_KEY)
-    prefix, value = line[:prefix_len], line[prefix_len:]
-    quote = '"' if value.lstrip().startswith('"') else ""
-    hex_value = value.strip().strip('"')
+def _cfb_vba_projects(ole: olefile.OleFileIO) -> list[_VbaProject]:
+    """Find the VBA projects stored as storages of the compound file.
+
+    A project root storage holds a ``PROJECT`` stream and a ``VBA`` storage ([MS-OVBA]
+    Section 2.2.1). Word names it ``Macros`` and Excel ``_VBA_PROJECT_CUR``; both are
+    children of the root storage. Only that level is searched: a project deeper in the
+    tree belongs to an embedded object, not to this document.
+    """
+    projects: list[_VbaProject] = []
+    for entry in sorted(ole.listdir(streams=False, storages=True)):
+        if len(entry) != 1:
+            continue
+        project_path = _resolve_stream(ole, [entry[0], _VBA_PROJECT_STREAM])
+        if project_path is None or _resolve_stream(ole, [entry[0], _VBA_STORAGE]) is None:
+            continue
+        if ole.get_type(project_path) != olefile.STGTY_STREAM:
+            continue
+        stream = _read_stream(ole, project_path)
+        if stream is None:
+            msg = f"VBA PROJECT stream {'/'.join(project_path)} cannot be read"
+            raise UnreadableFileError(msg)
+        path = "/".join(project_path)
+        projects.append(_VbaProject(where=f"{path} stream (CMG / DPB / GC)", stream=stream, protection=vba.read_project_protection(stream), path=path))
+    return projects
+
+
+def _storage_project_stream(compound_file: bytes) -> bytes | None:
+    """Return the ``PROJECT`` stream at the root of a project storage serialised as a compound file."""
     try:
-        encrypted = bytes.fromhex(hex_value)
-        seed = encrypted[0]
-        proj_key = encrypted[0] ^ encrypted[2]
-        cleared = vba.encode_data_encryption(_CMG_CLEAR_STATE, seed, proj_key)
-    except (ValueError, IndexError):
-        return line  # malformed CMG -- leave it untouched rather than corrupt the stream
-    if len(cleared) != len(hex_value):
-        return line  # different length -- cannot substitute in place
-    return f"{prefix}{quote}{cleared}{quote}" + value[len(value.rstrip()) :]
+        with olefile.OleFileIO(io.BytesIO(compound_file)) as inner:
+            path = _resolve_stream(inner, [_VBA_PROJECT_STREAM])
+            stream = _read_stream(inner, path) if path is not None else None
+    except _PARSE_ERRORS as exc:
+        msg = f"VbaProjectStg does not hold a readable compound file: {exc}"
+        raise UnreadableFileError(msg) from exc
+    return stream
+
+
+def _ppt_vba_project(ppt: bytes, chain: _PptEditChain) -> _VbaProject | None:
+    """Return the VBA project a presentation carries in its VbaProjectStg record, or ``None``."""
+    storage = _ppt_vba_storage(ppt, chain)
+    if storage is None:
+        return None
+    stream = _storage_project_stream(_ppt_vba_storage_bytes(ppt, storage))
+    if stream is None:
+        return None
+    return _VbaProject(where="PowerPoint Document VbaProjectStg record (via VBAInfoAtom) -> PROJECT stream (CMG / DPB / GC)", stream=stream, protection=vba.read_project_protection(stream))
+
+
+def _vba_gate(project: _VbaProject) -> Gate | None:
+    """Build the VBA-project-lock gate for ``project``, or ``None`` when the project is not locked."""
+    protection = project.protection
+    if not protection.locked:
+        return None
+    state = protection.describe()
+    if protection.password is vba.PasswordStorage.HASH:
+        note = f"{state} -- macro source is not encrypted: strip the lock, or crack the SHA-1 verifier for the literal password"
+        return Gate(gate=GateType.VBA_PROJECT, recovery=RecoveryClass.STRIP, scheme=HashScheme.VBA_SHA1, hashcat_mode=_VBA_HASHCAT_MODE, where=project.where, note=note)
+    password = protection.plaintext_password()
+    if password is not None:
+        raw = "" if protection.plaintext.isascii() else f" (bytes {protection.plaintext.hex()} in the project code page, shown as Windows-1252)"
+        note = f"project password (stored in clear): {password!r}{raw} -- read it, or strip the lock ({state})"
+        return Gate(gate=GateType.VBA_PROJECT, recovery=RecoveryClass.READ, where=project.where, note=note)
+    return Gate(gate=GateType.VBA_PROJECT, recovery=RecoveryClass.STRIP, where=project.where, note=f"{state} -- no password is stored: strip the lock")
+
+
+def _vba_hash(project: _VbaProject) -> ExtractedHash | None:
+    """Return the hashcat ``-m 110`` line of a hash-protected project, or ``None``."""
+    line = project.protection.hash_line()
+    if line is None:
+        return None
+    return ExtractedHash(scheme=HashScheme.VBA_SHA1, hashcat_mode=_VBA_HASHCAT_MODE, value=line, gate=GateType.VBA_PROJECT, opt_value=project.protection.unified_line())
+
+
+def _clear_storage_project(compound_file: bytes) -> bytes | None:
+    """Rewrite a project storage (compound-file bytes) with its lock cleared, or ``None`` when it is not locked."""
+    try:
+        with olefile.OleFileIO(io.BytesIO(compound_file)) as inner:
+            path = _resolve_stream(inner, [_VBA_PROJECT_STREAM])
+            stream = _read_stream(inner, path) if path is not None else None
+            cleared = vba.clear_project_protection(stream) if stream is not None else None
+            if path is None or cleared is None:
+                return None
+            tree = cfb.read_tree(inner)
+    except _PARSE_ERRORS as exc:
+        msg = f"VbaProjectStg does not hold a readable compound file: {exc}"
+        raise UnreadableFileError(msg) from exc
+    tree.put_stream(path, cleared)
+    return cfb.serialize(tree)
+
+
+def _ppt_clear_vba(current_user: bytes, ppt: bytes) -> tuple[bytes, bytes] | None:
+    """Clear the lock of the project in the VbaProjectStg record; ``None`` when there is nothing to clear.
+
+    The project storage is inflated, its ``PROJECT`` stream rewritten, and the storage
+    re-serialised and deflated into a new record that replaces the old one in the stream.
+    """
+    chain = _ppt_build_chain(current_user, ppt)
+    storage = _ppt_vba_storage(ppt, chain)
+    if storage is None:
+        return None
+    rebuilt = _clear_storage_project(_ppt_vba_storage_bytes(ppt, storage))
+    if rebuilt is None:
+        return None
+    change = _PptSplice(start=storage.offset, end=storage.end, replacement=_ppt_pack_vba_storage(storage, rebuilt))
+    return _ppt_splice(current_user, ppt, change)
+
+
+# --- Rights management ([MS-OFFCRYPTO] Section 2.1 / 2.2) ----------------------
+
+_DATA_SPACE_MAP: Final = "DataSpaceMap"  # maps protected streams to data space definitions (Section 2.1.6)
+_DATA_SPACE_INFO: Final = "DataSpaceInfo"  # storage of DataSpaceDefinition streams (Section 2.1.7)
+_TRANSFORM_INFO: Final = "TransformInfo"  # storage with one sub-storage per transform (Section 2.2.3 / 2.2.4)
+_TRANSFORM_PRIMARY: Final = "\x06Primary"  # stream that opens with the TransformInfoHeader (Section 2.1.8)
+# TransformInfoHeader.TransformID of the rights-management transform (Section 2.2.3 / 2.2.4).
+_IRM_TRANSFORM_ID: Final = "{C73DFACD-061F-43B0-8B64-0C620D2A8B50}"
+_STRUCTURE_ERRORS: Final = (ValueError, struct.error)
+
+
+def _read_u32(data: bytes, pos: int) -> tuple[int, int]:
+    """Read a little-endian u32 at ``pos``; return ``(value, next position)``."""
+    if pos < 0 or pos + 4 > len(data):
+        msg = f"data-space structure is truncated at offset {pos}"
+        raise ValueError(msg)
+    return int(struct.unpack_from("<I", data, pos)[0]), pos + 4
+
+
+def _read_unicode_lp_p4(data: bytes, pos: int) -> tuple[str, int]:
+    """Read a UNICODE-LP-P4 string ([MS-OFFCRYPTO] Section 2.1.2); return ``(text, next position)``.
+
+    A 4-byte byte length, the UTF-16LE text, then padding to a multiple of four bytes.
+    """
+    length, pos = _read_u32(data, pos)
+    if length % 2 or pos + length > len(data):
+        msg = f"length-prefixed string at offset {pos - 4} does not fit its structure"
+        raise ValueError(msg)
+    return data[pos : pos + length].decode("utf-16-le"), pos + length + (-length % 4)
+
+
+def _data_space_map(blob: bytes) -> list[tuple[tuple[str, ...], str]]:
+    """Parse a DataSpaceMap ([MS-OFFCRYPTO] Section 2.1.6) into ``(reference components, data space name)`` pairs."""
+    header_length, _ = _read_u32(blob, 0)
+    entry_count, _ = _read_u32(blob, 4)
+    entries: list[tuple[tuple[str, ...], str]] = []
+    pos = header_length
+    for _ in range(entry_count):
+        entry_start = pos
+        entry_length, pos = _read_u32(blob, pos)
+        component_count, pos = _read_u32(blob, pos)
+        components: list[str] = []
+        for _ in range(component_count):
+            _component_type, pos = _read_u32(blob, pos)
+            name, pos = _read_unicode_lp_p4(blob, pos)
+            components.append(name)
+        space, _ = _read_unicode_lp_p4(blob, pos)
+        entries.append((tuple(components), space))
+        pos = entry_start + entry_length
+    return entries
+
+
+def _data_space_transforms(blob: bytes) -> list[str]:
+    """Parse a DataSpaceDefinition ([MS-OFFCRYPTO] Section 2.1.7) into its transform reference names."""
+    header_length, _ = _read_u32(blob, 0)
+    reference_count, _ = _read_u32(blob, 4)
+    names: list[str] = []
+    pos = header_length
+    for _ in range(reference_count):
+        name, pos = _read_unicode_lp_p4(blob, pos)
+        names.append(name)
+    return names
+
+
+def _transform_id(blob: bytes) -> str:
+    """Return ``TransformID`` from a TransformInfoHeader ([MS-OFFCRYPTO] Section 2.1.8).
+
+    The header is ``TransformLength`` (4), ``TransformType`` (4), then the identifier
+    as a UNICODE-LP-P4 string.
+    """
+    return _read_unicode_lp_p4(blob, 8)[0]
+
+
+def _require_stream(ole: olefile.OleFileIO, parts: list[str]) -> bytes:
+    """Read a stream the data-space structures say must exist."""
+    data = _read_stream(ole, parts)
+    if data is None:
+        msg = f"data-space stream {_printable('/'.join(parts))} is missing or cannot be read"
+        raise ValueError(msg)
+    return data
+
+
+def _printable(name: str) -> str:
+    r"""Render a stream name with its control-character prefix spelled out (``\x09DRMContent``)."""
+    return "".join(char if char.isprintable() else f"\\x{ord(char):02x}" for char in name)
+
+
+def _irm_components(ole: olefile.OleFileIO) -> list[str]:
+    r"""Return the streams the ``\x06DataSpaces`` storage routes through the rights-management transform.
+
+    Follows DataSpaceMap -> DataSpaceInfo/<data space> -> TransformInfo/<transform>/\x06Primary and
+    compares each TransformID with the rights-management identifier. A password-encrypted
+    package also has a ``\x06DataSpaces`` storage, with a different transform, so the
+    storage alone decides nothing.
+    """
+    protected: list[str] = []
+    for components, space in _data_space_map(_require_stream(ole, [_DATA_SPACES, _DATA_SPACE_MAP])):
+        definition = _require_stream(ole, [_DATA_SPACES, _DATA_SPACE_INFO, space])
+        for transform in _data_space_transforms(definition):
+            primary = _require_stream(ole, [_DATA_SPACES, _TRANSFORM_INFO, transform, _TRANSFORM_PRIMARY])
+            if _transform_id(primary).upper() == _IRM_TRANSFORM_ID:
+                protected.append("/".join(components))
+    return protected
+
+
+def _rights_managed_streams(ole: olefile.OleFileIO, names: set[str]) -> list[str]:
+    r"""Return the rights-managed content streams of a document; empty when it is not rights-managed.
+
+    Two independent signals ([MS-OFFCRYPTO] Section 2.2): a data-space map that routes
+    content through the rights-management transform (``EncryptedPackage`` for an OOXML
+    document, ``\x09DRMContent`` for a binary one), and the ``\x09DRMContent`` stream itself,
+    whose name is reserved for rights-managed binary documents.
+
+    A file with an ``EncryptionInfo`` stream is a password-encrypted package and is never
+    examined here. An ``EncryptedPackage`` that neither that stream nor a
+    rights-management transform accounts for cannot be identified, and is refused.
+    """
+    if _has_stream(names, _ENCRYPTION_INFO):
+        return []
+    protected: list[str] = []
+    has_content = _has_stream(names, _DRM_CONTENT)
+    if _has_stream(names, _DATA_SPACES):
+        try:
+            protected = _irm_components(ole)
+        except _STRUCTURE_ERRORS as exc:
+            if not has_content:
+                msg = f"{_printable(_DATA_SPACES)} storage cannot be parsed: {exc}"
+                raise UnreadableFileError(msg) from exc
+    if has_content and _DRM_CONTENT not in protected:
+        protected.append(_DRM_CONTENT)
+    if not protected and _has_stream(names, _ENCRYPTED_PACKAGE):
+        msg = f"{_ENCRYPTED_PACKAGE} stream has neither an {_ENCRYPTION_INFO} stream nor a rights-management transform; its encryption cannot be identified"
+        raise UnreadableFileError(msg)
+    return protected
+
+
+def _irm_gate(protected: list[str]) -> Gate:
+    """Build the rights-management gate for the protected streams ``protected``."""
+    where = " + ".join(_printable(name) for name in protected)
+    note = "rights-managed (IRM): the content is AES-encrypted with a key the rights-management server issues to licensed users -- there is no password to recover, and nothing here can be stripped"
+    return Gate(gate=GateType.IRM, recovery=RecoveryClass.NONE, where=f"{where} via the {_printable(_DATA_SPACES)} rights-management transform", note=note)
 
 
 # --- Modern (ECMA-376 wrapper) helpers -----------------------------------------
@@ -1247,48 +1730,204 @@ def _decrypt_xls_workbook(password: str, open_info: _Rc4Open, workbook: bytes) -
     return bytes(out[: len(workbook)])
 
 
-# --- PowerPoint stream decryption ([MS-PPT] Section 2.3) -----------------------
+# --- PowerPoint stream decryption ([MS-PPT] Section 2.3.7) ---------------------
 
 
-def _decrypt_ppt_document(password: str, open_info: _Rc4Open, chain: _PptEditChain, ppt: bytes) -> bytes:
-    """Decrypt every persist object, zero the CryptSession10Container, mark unencrypted.
+def _ppt_rc4(password: str, open_info: _Rc4Open, block: int, data: bytes) -> bytes:
+    """RC4-decrypt ``data`` as one run under the key for ``block`` ([MS-OFFCRYPTO] Section 2.3.5.2)."""
+    params = Rc4StreamParams(scheme=Rc4Scheme.CRYPTOAPI, key_bits=open_info.key_bits, block_size=max(len(data), 1), first_block=block)
+    return rc4legacy.decrypt_stream(password, open_info.salt, data, params)
 
-    Per ppt97 in msoffcrypto-tool the current UserEditAtom's ``recLen`` is trimmed
-    from ``0x20`` to ``0x1C`` so the dropped ``encryptSessionPersistIdRef`` field is
-    no longer read -- a same-size edit that leaves the stream length intact.
+
+def _ppt_decrypt_objects(password: str, open_info: _Rc4Open, chain: _PptEditChain, ppt: bytes) -> bytes:
+    """Return the PowerPoint Document stream with every persist object decrypted in place.
+
+    Each persist object is one RC4 run keyed by its persist object identifier, covering
+    exactly ``8 + recLen`` bytes from its directory offset, where ``recLen`` is read from
+    the object's own decrypted header. The CryptSession10Container is the object named
+    by ``encryptSessionPersistIdRef``; it, the UserEditAtom and the PersistDirectoryAtom
+    are stored in clear and are left untouched.
     """
     out = bytearray(ppt)
-    offsets = sorted(set(chain.directory.values()))
-    for index, offset in enumerate(offsets):
-        header = _ppt_parse_rh(ppt, offset)
-        if header is None:
+    spans: list[tuple[int, int]] = []
+    for persist_id, offset in chain.directory.items():
+        if persist_id == chain.encrypt_session_persist_id_ref:
             continue
-        rec_type, rec_len = header
-        if rec_type == _RT_CRYPTSESSION10CONTAINER:
-            out[offset : offset + _PPT_RH_LEN + rec_len] = bytes(_PPT_RH_LEN + rec_len)  # drop the container
-            continue
-        if rec_type in (_RT_USEREDITATOM, _RT_PERSISTDIRECTORYATOM):
-            continue
-        end = offsets[index + 1] if index + 1 < len(offsets) else len(ppt)
-        block_bytes = end - offset
-        persist_id = next((pid for pid, off in chain.directory.items() if off == offset), 0)
-        # Each persist object is one RC4 block keyed by its persist_id -- no re-keying
-        # within the object. Set block_size > block_bytes so decrypt_stream derives
-        # one key for the whole span (msoffcrypto-tool ppt97 model).
-        block_size = block_bytes + open_info.key_bits
-        params = Rc4StreamParams(scheme=Rc4Scheme.CRYPTOAPI, key_bits=open_info.key_bits, block_size=block_size, first_block=persist_id)
-        out[offset : offset + block_bytes] = rc4legacy.decrypt_stream(password, open_info.salt, ppt[offset : offset + block_bytes], params)
-    _clear_ppt_encryption_marker(out, chain)
-    return bytes(out[: len(ppt)])
+        if offset + _PPT_RH_LEN > len(ppt):
+            msg = f"persist object {persist_id} at offset {offset} lies outside the PowerPoint Document stream"
+            raise UnreadableFileError(msg)
+        header = _ppt_rc4(password, open_info, persist_id, ppt[offset : offset + _PPT_RH_LEN])
+        end = offset + _PPT_RH_LEN + int(struct.unpack_from("<I", header, 4)[0])
+        if end > len(ppt):
+            msg = f"persist object {persist_id} at offset {offset} decrypts to a record that runs past the end of the stream"
+            raise UnreadableFileError(msg)
+        out[offset:end] = _ppt_rc4(password, open_info, persist_id, ppt[offset:end])
+        spans.append((offset, end))
+    spans.sort()
+    if any(following[0] < current[1] for current, following in itertools.pairwise(spans)):
+        msg = "persist objects of the PowerPoint Document stream overlap"
+        raise UnreadableFileError(msg)
+    return bytes(out)
 
 
-def _clear_ppt_encryption_marker(ppt: bytearray, chain: _PptEditChain) -> None:
-    """Trim the current UserEditAtom recLen so the encryption reference is dropped."""
-    start = chain.current_edit_offset
-    header = _ppt_parse_rh(bytes(ppt), start)
-    if header is None or header[0] != _RT_USEREDITATOM or header[1] != _USEREDITATOM_ENCRYPTED_LEN:
-        return
-    struct.pack_into("<I", ppt, start + 4, _USEREDITATOM_PLAIN_LEN)
+def _ppt_pack_persist_directory(directory: dict[int, int]) -> bytes:
+    """Serialise a persist object directory as one PersistDirectoryAtom ([MS-PPT] Section 2.3.4)."""
+    body = bytearray()
+    identifiers = sorted(directory)
+    start = 0
+    while start < len(identifiers):
+        stop = start + 1
+        while stop < len(identifiers) and identifiers[stop] == identifiers[stop - 1] + 1 and stop - start < _PERSIST_COUNT_MAX:
+            stop += 1
+        body += struct.pack("<I", identifiers[start] | ((stop - start) << _PERSIST_COUNT_SHIFT))
+        for persist_id in identifiers[start:stop]:
+            body += struct.pack("<I", directory[persist_id])
+        start = stop
+    return struct.pack("<HHI", 0, _RT_PERSISTDIRECTORYATOM, len(body)) + bytes(body)
+
+
+def _ppt_rebuild_plain(plain: bytes, chain: _PptEditChain) -> tuple[bytes, int]:
+    """Lay the decrypted persist objects out as an unencrypted stream; return it with its edit offset.
+
+    The result is the shape PowerPoint writes for an unencrypted document: the persist
+    objects in their original order without the CryptSession10Container, one
+    PersistDirectoryAtom, and one UserEditAtom of ``recLen`` 0x1C, which has no
+    ``encryptSessionPersistIdRef`` ([MS-PPT] Section 2.3.3).
+    """
+    out = bytearray()
+    directory: dict[int, int] = {}
+    for persist_id, offset in sorted(chain.directory.items(), key=lambda item: item[1]):
+        if persist_id == chain.encrypt_session_persist_id_ref:
+            continue
+        record = _ppt_record_at(plain, offset, len(plain))
+        directory[persist_id] = len(out)
+        out += plain[offset : record.end]
+    directory_offset = len(out)
+    out += _ppt_pack_persist_directory(directory)
+    edit_offset = len(out)
+    body_start = chain.current_edit_offset + _PPT_RH_LEN
+    body = bytearray(plain[body_start : body_start + _USEREDITATOM_BODY_LEN])
+    struct.pack_into("<II", body, _USEREDIT_LAST_EDIT_OFFSET, 0, directory_offset)
+    out += struct.pack("<HHI", 0, _RT_USEREDITATOM, _USEREDITATOM_PLAIN_LEN) + bytes(body)
+    return bytes(out), edit_offset
+
+
+def _ppt_plain_current_user(current_user: bytes, edit_offset: int) -> bytes:
+    """Return the CurrentUserAtom marked unencrypted and pointing at ``edit_offset`` ([MS-PPT] Section 2.3.2)."""
+    out = bytearray(current_user)
+    struct.pack_into("<II", out, _CURRENTUSER_HEADER_TOKEN_OFFSET, _CURRENTUSER_TOKEN_PLAIN, edit_offset)
+    return bytes(out)
+
+
+def _blip_field_widths(rec_type: int, rec_instance: int, rec_len: int) -> list[int]:
+    """Return the widths of the fields that follow the header of an OfficeArt blip record.
+
+    One or two 16-byte UIDs (the low bit of ``recInstance`` selects two), then the
+    34-byte metafile header or the 1-byte tag, then the image data ([MS-ODRAW] Section
+    2.2.24-2.2.30).
+    """
+    if rec_type == _OFFICEART_FBSE:
+        msg = "the Pictures stream holds an OfficeArtFBSE record; decrypting that record form is not supported"
+        raise NotImplementedError(msg)
+    layout = _BLIP_LAYOUT.get(rec_type)
+    if layout is None or (rec_instance & ~1) not in layout[0]:
+        msg = f"Pictures stream record 0x{rec_type:04X} (instance 0x{rec_instance:03X}) is not an OfficeArt blip after decryption"
+        raise UnreadableFileError(msg)
+    widths = [_BLIP_UID_LEN] * (1 + (rec_instance & 1)) + [layout[1]]
+    if sum(widths) > rec_len:
+        msg = f"OfficeArt blip 0x{rec_type:04X} is shorter than its fixed fields"
+        raise UnreadableFileError(msg)
+    return [*widths, rec_len - sum(widths)]
+
+
+def _ppt_decrypt_pictures(password: str, open_info: _Rc4Open, pictures: bytes) -> bytes:
+    """Decrypt the ``Pictures`` stream ([MS-PPT] Section 2.3.7).
+
+    The stream is an array of OfficeArt blip records. Every field of a record -- the
+    header, each UID, the metafile header or tag byte, and the image data -- is
+    encrypted on its own under the key for block 0, so the cipher restarts at each
+    field boundary.
+    """
+    out = bytearray()
+    pos = 0
+    while pos + _PPT_RH_LEN <= len(pictures):
+        header = _ppt_rc4(password, open_info, 0, pictures[pos : pos + _PPT_RH_LEN])
+        ver_instance, rec_type, rec_len = struct.unpack("<HHI", header)
+        widths = _blip_field_widths(rec_type, ver_instance >> 4, rec_len)
+        end = pos + _PPT_RH_LEN + rec_len
+        if end > len(pictures):
+            msg = f"OfficeArt blip at offset {pos} of the Pictures stream runs past the end of the stream"
+            raise UnreadableFileError(msg)
+        out += header
+        pos += _PPT_RH_LEN
+        for width in widths:
+            out += _ppt_rc4(password, open_info, 0, pictures[pos : pos + width])
+            pos += width
+    return bytes(out) + pictures[pos:]
+
+
+@dataclass(frozen=True)
+class _SummaryStream:
+    """One EncryptedStreamDescriptor of the encrypted summary stream ([MS-OFFCRYPTO] Section 2.3.5.3)."""
+
+    offset: int
+    size: int
+    block: int
+    is_stream: bool
+    name: str
+
+
+def _summary_descriptors(array: bytes) -> list[_SummaryStream]:
+    """Parse the decrypted ``EncryptedStreamDescriptorCount`` + descriptor array."""
+    count, pos = _read_u32(array, 0)
+    descriptors: list[_SummaryStream] = []
+    for _ in range(count):
+        if pos + _SUMMARY_DESCRIPTOR_FIXED_LEN > len(array):
+            msg = "EncryptedStreamDescriptor array is truncated"
+            raise ValueError(msg)
+        offset, size, block, name_size, flags = struct.unpack_from("<IIHBB", array, pos)
+        pos += _SUMMARY_DESCRIPTOR_FIXED_LEN
+        name_end = pos + 2 * name_size
+        if name_end + 2 > len(array):
+            msg = "EncryptedStreamDescriptor name is truncated"
+            raise ValueError(msg)
+        name = array[pos:name_end].decode("utf-16-le")
+        descriptors.append(_SummaryStream(offset=offset, size=size, block=block, is_stream=bool(flags & _SUMMARY_FLAG_STREAM), name=name))
+        pos = name_end + 2  # the name is followed by a UTF-16 terminator
+    return descriptors
+
+
+def _ppt_decrypt_summary(password: str, open_info: _Rc4Open, blob: bytes) -> dict[str, bytes]:
+    r"""Decrypt the property-set streams held in ``EncryptedSummary`` ([MS-OFFCRYPTO] Section 2.3.5.4).
+
+    The stream opens with the offset and size of the descriptor array. That 8-byte
+    header and the array (a count, then one descriptor per stream) are each encrypted
+    as their own run under block 0; each described stream is encrypted under its
+    descriptor's block number. Returns
+    ``{stream name: content}``, normally ``\x05SummaryInformation`` and
+    ``\x05DocumentSummaryInformation``.
+    """
+    try:
+        header = _ppt_rc4(password, open_info, 0, blob[:_SUMMARY_HEADER_LEN])
+        array_offset, _ = _read_u32(header, 0)
+        array_size, _ = _read_u32(header, 4)
+        if array_offset < _SUMMARY_HEADER_LEN or array_offset + array_size > len(blob):
+            msg = "descriptor array lies outside the stream"
+            raise ValueError(msg)
+        descriptors = _summary_descriptors(_ppt_rc4(password, open_info, 0, blob[array_offset : array_offset + array_size]))
+    except _STRUCTURE_ERRORS as exc:
+        msg = f"{_PPT_ENCRYPTED_SUMMARY} stream cannot be parsed: {exc}"
+        raise UnreadableFileError(msg) from exc
+    streams: dict[str, bytes] = {}
+    for descriptor in descriptors:
+        if not descriptor.is_stream:
+            msg = f"{_PPT_ENCRYPTED_SUMMARY} holds the encrypted storage {descriptor.name!r}; restoring storages is not supported"
+            raise NotImplementedError(msg)
+        if not descriptor.name or "/" in descriptor.name or descriptor.offset + descriptor.size > len(blob):
+            msg = f"{_PPT_ENCRYPTED_SUMMARY} descriptor {descriptor.name!r} lies outside the stream"
+            raise UnreadableFileError(msg)
+        streams[descriptor.name] = _ppt_rc4(password, open_info, descriptor.block, blob[descriptor.offset : descriptor.offset + descriptor.size])
+    return streams
 
 
 # --- Gate construction ---------------------------------------------------------
@@ -1308,29 +1947,75 @@ def _rc4_open_gate(app: str, open_info: _Rc4Open, opens_with_default: str | None
     return Gate(gate=GateType.OPEN, recovery=recovery, scheme=open_info.hash_scheme, hashcat_mode=open_info.hashcat_mode, where=where, note=note)
 
 
-def _vba_gate(ole: olefile.OleFileIO) -> Gate | None:
-    """Build the VBA-project-lock gate if an embedded project is present."""
-    if _find_project_stream(ole) is None:
-        return None
-    has_hash = _vba_hash_line(ole) is not None
-    scheme = HashScheme.VBA_SHA1 if has_hash else None
-    mode = 110 if has_hash else None
-    note = "macro source is not encrypted -- clear the DPB/CMG lock (crack the SHA-1 verifier only for the literal password)"
-    return Gate(gate=GateType.VBA_PROJECT, recovery=RecoveryClass.STRIP, scheme=scheme, hashcat_mode=mode, where="embedded VBA storage -> PROJECT stream (DPB=)", note=note)
-
-
 def _signature_gate(names: set[str]) -> Gate | None:
-    """Build the digital-signature gate if a ``_signatures`` stream is present."""
-    if _SIGNATURES not in names:
+    """Build the digital-signature gate when a binary-format signature part is present.
+
+    A binary document carries its signatures in the ``_signatures`` stream (CryptoAPI
+    form, [MS-OFFCRYPTO] Section 2.5.1), the ``_xmlsignatures`` storage (XML-DSig form,
+    Section 2.5.2), or both.
+    """
+    found = [name for name in (_SIGNATURES, _XML_SIGNATURES) if _has_stream(names, name)]
+    if not found:
         return None
-    return Gate(gate=GateType.SIGNATURE, recovery=RecoveryClass.NONE, where=_SIGNATURES, note="public-key integrity -- run `opt bypass --remove-signatures` to drop the claim; never recoverable")
+    return Gate(gate=GateType.SIGNATURE, recovery=RecoveryClass.NONE, where=" + ".join(found), note="public-key integrity -- run `opt bypass --remove-signatures` to drop the claim; never recoverable")
 
 
-def _irm_gate(names: set[str]) -> Gate | None:
-    """Build the IRM gate if a ``DRMContent`` storage is present (MSG files with RMS protection)."""
-    if not any(n.lower() == "drmcontent" for n in names):
+def _mpp_gate(gate_type: GateType, state: mpp_crypto.PasswordState, label: str) -> Gate | None:
+    """Build the gate for one Project password (open or write-reservation), or ``None`` when it is not set."""
+    if not state.present:
         return None
-    return Gate(gate=GateType.IRM, recovery=RecoveryClass.NONE, where="DRMContent storage (IRM/RMS)", note="message encrypted with Azure RMS -- requires the RMS server and recipient credentials; not password-recoverable")
+    kind = "open" if gate_type is GateType.OPEN else "write-reservation"
+    if state.password is not None:
+        note = f"DECODE: {label} {kind} password recovered directly from the Props stream ({len(state.password)} chars)"
+        return Gate(gate=gate_type, recovery=RecoveryClass.DECODE, where=f"{label} Props stream password block (XOR mask + fixed permutation)", note=note)
+    note = f"{label} {kind} password is set, but this Project format is not handled: its password scheme is not implemented, so nothing can be decoded, extracted or removed (only MPP9 / Project 2000-2003 is supported)"
+    return Gate(gate=gate_type, recovery=RecoveryClass.CRACK, where=f"{label} Props stream PASSWORD_FLAG", note=note)
+
+
+# --- Container output ----------------------------------------------------------
+
+
+def _unreadable(exc: BaseException) -> str:
+    """Word a container parse failure for :class:`UnreadableFileError`."""
+    return f"compound file cannot be read: {exc}"
+
+
+def _write_container(path: Path, out: Path, edits: dict[str, bytes | None]) -> None:
+    """Apply stream ``edits`` to the copy of ``path`` already at ``out``.
+
+    ``edits`` maps a ``/``-joined entry path to its new content, or to ``None`` to delete
+    the stream or storage. When every edit keeps an existing stream at its size the
+    bytes are overwritten in place, leaving the rest of the file untouched. Any other
+    edit needs a different sector layout, so the whole compound file is rebuilt from
+    the storage tree of ``path``.
+    """
+    try:
+        with olefile.OleFileIO(str(path)) as ole:
+            in_place = all(data is not None and _same_size_stream(ole, name, data) for name, data in edits.items())
+            tree = None if in_place else cfb.read_tree(ole)
+    except _PARSE_ERRORS as exc:
+        raise UnreadableFileError(_unreadable(exc)) from exc
+    if tree is None:
+        with olefile.OleFileIO(str(out), write_mode=True) as out_ole:
+            for name, data in edits.items():
+                logger.debug("writing %s in place (%d bytes)", name, len(data or b""))
+                out_ole.write_stream(name.split("/"), data)
+        return
+    for name, data in edits.items():
+        logger.debug("rebuilding container: %s %s", "deleting" if data is None else "storing", name)
+        if data is None:
+            tree.remove(name.split("/"))
+        else:
+            tree.put_stream(name.split("/"), data)
+    out.write_bytes(cfb.serialize(tree))
+
+
+def _same_size_stream(ole: olefile.OleFileIO, name: str, data: bytes) -> bool:
+    """Whether ``name`` is an existing stream whose size equals ``len(data)``."""
+    parts = name.split("/")
+    if not ole.exists(parts) or ole.get_type(parts) != olefile.STGTY_STREAM:
+        return False
+    return int(ole.get_size(parts)) == len(data)
 
 
 class OleHandler(FormatHandler):
@@ -1398,10 +2083,13 @@ class OleHandler(FormatHandler):
         failure (e.g. an XOR-obfuscated workbook whose array cannot be reconstructed)
         raises out of here instead of silently leaving a byte-identical copy behind.
 
-        When ``remove_signatures`` is set, the legacy ``_signatures`` stream is zeroed
-        so the digital signature no longer validates -- opt-in and destructive. (CFB
-        streams can only be overwritten in place, not deleted, so the emptied stream
-        remains but the signature blob is gone.)
+        When ``remove_signatures`` is set, the ``_signatures`` stream and the
+        ``_xmlsignatures`` storage are deleted, leaving an unsigned document -- opt-in
+        and destructive.
+
+        Edits that keep every stream at its size are written in place on a copy; an
+        edit that resizes, adds or deletes a stream is written as a rebuilt compound
+        file.
         """
         try:
             with olefile.OleFileIO(str(path)) as ole:
@@ -1415,10 +2103,7 @@ class OleHandler(FormatHandler):
         shutil.copyfile(str(path), str(out))
         if not edits:
             return 0  # nothing removable -- a faithful copy is still the correct output
-        with olefile.OleFileIO(str(out), write_mode=True) as out_ole:
-            for stream_path, data in edits.items():
-                logger.debug("bypass: writing %s (%d bytes)", stream_path, len(data))
-                out_ole.write_stream(stream_path.split("/"), data)
+        _write_container(path, out, edits)
         return len(edits)
 
     @override
@@ -1432,6 +2117,12 @@ class OleHandler(FormatHandler):
                 return
             app = _classify_legacy(names)
             logger.debug("decrypt: routing=legacy app=%s", app)
+            if _rights_managed_streams(ole, names):
+                msg = "rights-managed (IRM) content is encrypted with a key issued by the rights-management server; it cannot be decrypted with a password"
+                raise NotImplementedError(msg)
+            if app == _LegacyApp.PPT:
+                self._decrypt_ppt(ole, path, out, password)
+                return
             self._decrypt_legacy(ole, path, out, password, app)
 
     # --- Modern wrapper --------------------------------------------------------
@@ -1544,6 +2235,8 @@ class OleHandler(FormatHandler):
     def _legacy_needs_key(self, ole: olefile.OleFileIO, names: set[str]) -> bool:
         """Whether a legacy document carries a keyed (RC4) open scheme."""
         app = _classify_legacy(names)
+        if _rights_managed_streams(ole, names):
+            return True  # the content is ciphertext whose key the rights-management server holds
         if app == _LegacyApp.DOC:
             fib = _parse_fib(_read_stream(ole, _WORD_DOCUMENT) or b"")
             return bool(fib and fib.f_encrypted and not fib.f_obfuscation)
@@ -1553,14 +2246,9 @@ class OleHandler(FormatHandler):
         if app == _LegacyApp.PPT:
             return self._ppt_open_info(ole) is not None
         if app == _LegacyApp.MPP:
-            mpp_dir = mpp_crypto.detect_mpp_version(ole)
-            if mpp_dir is not None:
-                props_data = mpp_crypto.locate_props_stream(ole, mpp_dir)
-                if props_data is not None:
-                    props = mpp_crypto.parse_props(props_data)
-                    if mpp_crypto.has_open_password(props) and mpp_crypto.decode_mpp9_password(props) is None:
-                        return True
-            return False
+            mpp_dir, props = self._mpp_props(ole)
+            state = mpp_crypto.open_password_state(props, mpp_dir)
+            return state.present and not state.handled  # the MPP9 password is a keyless decode
         return False
 
     def _workbook(self, ole: olefile.OleFileIO) -> bytes | None:
@@ -1573,11 +2261,26 @@ class OleHandler(FormatHandler):
 
     def _ppt_open_info(self, ole: olefile.OleFileIO) -> _Rc4Open | None:
         """Read the two PowerPoint streams and parse the open descriptor."""
-        current_user = _read_stream(ole, _CURRENT_USER)
-        ppt = _read_stream(ole, _PPT_DOCUMENT)
-        if current_user is None or ppt is None:
-            return None
-        return _ppt_open(current_user, ppt)
+        with _reading("PowerPoint Document stream"):
+            return _ppt_open(*_ppt_streams(ole))
+
+    def _ppt_plain_document(self, ole: olefile.OleFileIO) -> tuple[bytes, bytes] | None:
+        """Return the Current User stream and the PowerPoint Document stream with its persist objects in clear.
+
+        An unencrypted presentation is returned as stored. One encrypted under the
+        built-in default password -- which PowerPoint applies on its own when only a
+        modify password is set -- is decrypted in memory, keeping every offset. ``None``
+        means the persist objects are encrypted under a password that is not known here.
+        """
+        with _reading("PowerPoint Document stream"):
+            current_user, ppt = _ppt_streams(ole)
+            open_info = _ppt_open(current_user, ppt)
+            if open_info is None:
+                return current_user, ppt
+            password = self._legacy_default(_LegacyApp.PPT, open_info)
+            if password is None:
+                return None
+            return current_user, _ppt_decrypt_objects(password, open_info, _ppt_build_chain(current_user, ppt), ppt)
 
     def _legacy_open_info(self, ole: olefile.OleFileIO, app: str | None) -> _Rc4Open | None:
         """Dispatch to the per-app RC4 open-descriptor parser."""
@@ -1613,66 +2316,40 @@ class OleHandler(FormatHandler):
             return self._mpp_open_gate(ole)
         return None
 
-    def _mpp_open_gate(self, ole: olefile.OleFileIO) -> Gate | None:
-        """Detect and decode the MPP open password.
-
-        MPP9: DECODE — plaintext password recovered via XOR+permutation.
-        MPP14: probe for [MS-OFFCRYPTO] EncryptionInfo XML in the Props value.
-        MPP12: unknown encryption, honest GAP.
-        """
+    def _mpp_props(self, ole: olefile.OleFileIO) -> tuple[str, dict[int, bytes]]:
+        """Return the format marker and the parsed Props stream of a Project file."""
         mpp_dir = mpp_crypto.detect_mpp_version(ole)
         if mpp_dir is None:
-            return None
-        props_data = mpp_crypto.locate_props_stream(ole, mpp_dir)
-        if props_data is None:
-            return None
-        props = mpp_crypto.parse_props(props_data)
-        if not mpp_crypto.has_open_password(props):
-            return None
-        password = mpp_crypto.decode_mpp9_password(props)
-        if password is not None:
-            note = f"DECODE: MPP9 password recovered directly from Props stream ({len(password)} chars)"
-            return Gate(gate=GateType.OPEN, recovery=RecoveryClass.DECODE, where="MPP Props9 PROTECTION_PASSWORD_HASH", note=note)
-        return self._mpp_probe_encryption_info(props, mpp_dir)
+            msg = "Project file has no readable format directory"
+            raise UnreadableFileError(msg)
+        try:
+            return mpp_dir, mpp_crypto.read_props(ole, mpp_dir)
+        except ValueError as exc:
+            raise UnreadableFileError(str(exc)) from exc
 
-    def _mpp_probe_encryption_info(self, props: dict[int, bytes], mpp_dir: str) -> Gate:
-        """Probe whether the Props password-data value contains [MS-OFFCRYPTO] EncryptionInfo.
+    def _mpp_open_gate(self, ole: olefile.OleFileIO) -> Gate | None:
+        """Build the open-password gate of a Project file.
 
-        MPP14 may store standard Office encryption XML in the PROTECTION_PASSWORD_HASH
-        property (MPXJ variable name ``encryptionXmlPresent`` suggests this). If found,
-        the existing ecma376 parser handles it and hashcat modes 9400-9600 apply.
+        MPP9 stores the password reversibly in its Props stream (DECODE). MPP12 and
+        MPP14 use a scheme that is not implemented; they are reported as protected
+        and not handled, never decoded with the MPP9 algorithm.
         """
-        pw_data = props.get(mpp_crypto.PROPS_KEY_PASSWORD_DATA)
-        if pw_data is not None and (b"<encryption" in pw_data or b"<?xml" in pw_data):
-            try:
-                agile_header = b"\x04\x00\x04\x00\x40\x00\x00\x00"
-                blob = agile_header + pw_data if b"<encryption" in pw_data else pw_data
-                info = ecma376.parse_encryption_info(blob)
-                ecma376.office_hash_line(info)
-                logger.debug("MPP14 agile EncryptionInfo found in Props")
-                note = f"MPP14 open password: standard [MS-OFFCRYPTO] agile encryption found in Props ({mpp_dir}) -> hashcat -m 9600"
-                return Gate(gate=GateType.OPEN, recovery=RecoveryClass.CRACK, scheme=HashScheme.OFFICE_2013, hashcat_mode=9600, where=f"MPP Props {mpp_dir} PROTECTION_PASSWORD_HASH (agile XML)", note=note)
-            except (ValueError, struct.error):
-                logger.debug("MPP Props password data looks like XML but failed to parse as EncryptionInfo")
-        note = f"MPP open password detected (PASSWORD_FLAG set) but decode failed -- {mpp_dir} encryption not yet supported (MPP12/14 GAP)"
-        return Gate(gate=GateType.OPEN, recovery=RecoveryClass.CRACK, where=f"MPP Props {mpp_dir} PASSWORD_FLAG set", note=note)
+        mpp_dir, props = self._mpp_props(ole)
+        return _mpp_gate(GateType.OPEN, mpp_crypto.open_password_state(props, mpp_dir), mpp_crypto.format_label(mpp_dir))
 
     def _mpp_protection_gates(self, ole: olefile.OleFileIO) -> list[Gate]:
-        """Detect the MPP9 write-reservation gate (DECODE class)."""
-        mpp_dir = mpp_crypto.detect_mpp_version(ole)
-        if mpp_dir is None:
-            return []
-        props_data = mpp_crypto.locate_props_stream(ole, mpp_dir)
-        if props_data is None:
-            return []
-        props = mpp_crypto.parse_props(props_data)
-        if not mpp_crypto.has_write_reservation(props):
-            return []
-        password = mpp_crypto.decode_mpp9_write_password(props)
-        if password is None:
-            return [Gate(gate=GateType.MODIFY, recovery=RecoveryClass.CRACK, where="MPP Props PASSWORD_FLAG bit 1", note="MPP write-reservation detected but decode failed")]
-        note = f"DECODE: MPP9 write-reservation password recovered ({len(password)} chars)"
-        return [Gate(gate=GateType.MODIFY, recovery=RecoveryClass.DECODE, where="MPP Props9 WRITE_RESERVATION_PASSWORD_HASH", note=note)]
+        """Build the write-reservation gate of a Project file (decoded for MPP9 only)."""
+        mpp_dir, props = self._mpp_props(ole)
+        gate = _mpp_gate(GateType.MODIFY, mpp_crypto.write_password_state(props, mpp_dir), mpp_crypto.format_label(mpp_dir))
+        return [gate] if gate is not None else []
+
+    def _bypass_mpp(self, ole: olefile.OleFileIO) -> None:
+        """Refuse a Project file that carries a password: none of its password forms can be removed."""
+        mpp_dir, props = self._mpp_props(ole)
+        states = (mpp_crypto.open_password_state(props, mpp_dir), mpp_crypto.write_password_state(props, mpp_dir))
+        if any(state.present for state in states):
+            msg = f"{mpp_crypto.format_label(mpp_dir)} password protection cannot be removed: rewriting Project Props streams is not supported"
+            raise NotImplementedError(msg)
 
     def _legacy_default(self, app: str, open_info: _Rc4Open) -> str | None:
         """Return the default password that opens ``open_info`` for ``app``."""
@@ -1686,22 +2363,38 @@ class OleHandler(FormatHandler):
     def _legacy_gates(self, ole: olefile.OleFileIO, names: set[str]) -> list[Gate]:
         """Collect every gate on a legacy binary document."""
         app = _classify_legacy(names)
+        rights_managed = _rights_managed_streams(ole, names)
+        if rights_managed:
+            # Every other stream of a rights-managed file is a placeholder document shown to
+            # applications that cannot open the protected content; its gates describe nothing real.
+            return [_irm_gate(rights_managed)]
         gates: list[Gate] = []
         if app is not None:
             open_gate = self._legacy_open_gate(ole, app)
             if open_gate is not None:
                 gates.append(open_gate)
             gates.extend(self._legacy_protection_gates(ole, app))
-        vba_gate = _vba_gate(ole)
-        if vba_gate is not None:
-            gates.append(vba_gate)
+        gates.extend(gate for gate in map(_vba_gate, self._vba_projects(ole, app)) if gate is not None)
         signature_gate = _signature_gate(names)
         if signature_gate is not None:
             gates.append(signature_gate)
-        irm_gate = _irm_gate(names)
-        if irm_gate is not None:
-            gates.append(irm_gate)
         return gates
+
+    def _vba_projects(self, ole: olefile.OleFileIO, app: str | None) -> list[_VbaProject]:
+        """Return every VBA project of the document, whichever way its host stores it.
+
+        Word and Excel keep the project as a storage of the compound file. PowerPoint
+        keeps it in a record of the PowerPoint Document stream, which is readable only
+        when that stream is (see :meth:`_ppt_plain_document`).
+        """
+        with _reading("VBA project"):
+            projects = _cfb_vba_projects(ole)
+            if app == _LegacyApp.PPT:
+                plain = self._ppt_plain_document(ole)
+                project = _ppt_vba_project(plain[1], _ppt_build_chain(*plain)) if plain is not None else None
+                if project is not None:
+                    projects.append(project)
+            return projects
 
     def _legacy_protection_gates(self, ole: olefile.OleFileIO, app: str) -> list[Gate]:
         """Enumerate the non-encrypting protection gates per legacy app."""
@@ -1716,16 +2409,21 @@ class OleHandler(FormatHandler):
         return []
 
     def _ppt_protection_gates(self, ole: olefile.OleFileIO) -> list[Gate]:
-        """PowerPoint modify-password gate from the cleartext ModifyPasswordAtom ([MS-PPT] Section 2.4.7)."""
-        if self._ppt_open_info(ole) is not None:
-            return []  # open-encrypted: the atom is inside the encrypted stream -- decrypt first
-        ppt = _read_stream(ole, _PPT_DOCUMENT)
-        if ppt is None:
+        """PowerPoint modify-password gate from the cleartext ModifyPasswordAtom ([MS-PPT] Section 2.4.7).
+
+        A presentation with a modify password is always encrypted, under the built-in
+        default password when the user set no open password, so the atom is looked up
+        in the decrypted stream whenever the default password opens it.
+        """
+        plain = self._ppt_plain_document(ole)
+        if plain is None:
+            return []  # encrypted under an unknown password: nothing below the open gate is readable yet
+        with _reading("PowerPoint Document stream"):
+            atom = _ppt_find_modify_password(plain[1], _ppt_build_chain(*plain))
+        if atom is None or not atom.length:
             return []
-        atom = _ppt_find_modify_password(ppt)
-        if atom is None:
-            return []
-        return [Gate(gate=GateType.MODIFY, recovery=RecoveryClass.READ, where="ModifyPasswordAtom (RT_CString 0x0FBA, recInstance 0x003)", note=f"modify password (cleartext): {atom.password!r} -- read it, or STRIP the atom")]
+        where = "ModifyPasswordAtom in the PP10DocBinaryTagExtension of the DocumentContainer (PowerPoint Document stream)"
+        return [Gate(gate=GateType.MODIFY, recovery=RecoveryClass.READ, where=where, note=f"modify password (cleartext): {atom.password!r} -- read it, or STRIP the atom")]
 
     def _xls_protection_gates(self, ole: olefile.OleFileIO) -> list[Gate]:
         """16-bit verifier gates in a plaintext Workbook (Password/FileSharing/Prot4Rev/Feat).
@@ -1777,15 +2475,13 @@ class OleHandler(FormatHandler):
         """Emit the open ``$oldoffice$`` hash line, XOR verifier lines, and VBA 110."""
         app = _classify_legacy(names)
         hashes: list[ExtractedHash] = []
+        if _rights_managed_streams(ole, names):
+            return hashes  # rights-managed content has no password-derived verifier
         open_info = self._legacy_open_info(ole, app)
         if open_info is not None:
             opt_line = rc4legacy.unified_rc4_office_line(open_info.scheme, open_info.salt, open_info.key_bits, open_info.enc_verifier, open_info.enc_verifier_hash)
             hashes.append(ExtractedHash(scheme=open_info.hash_scheme, hashcat_mode=open_info.hashcat_mode, value=open_info.hash_line(), gate=GateType.OPEN, opt_value=opt_line))
-        vba_line = _vba_hash_line(ole)
-        if vba_line is not None:
-            dpb = _vba_dpb(ole)
-            opt_vba = vba.unified_vba_line(dpb) if dpb is not None else None
-            hashes.append(ExtractedHash(scheme=HashScheme.VBA_SHA1, hashcat_mode=110, value=vba_line, gate=GateType.VBA_PROJECT, opt_value=opt_vba))
+        hashes.extend(extracted for extracted in map(_vba_hash, self._vba_projects(ole, app)) if extracted is not None)
         return hashes
 
     # --- Legacy decrypt --------------------------------------------------------
@@ -1886,89 +2582,128 @@ class OleHandler(FormatHandler):
                 return {}
             name = next(n for n in _WORKBOOK_STREAMS if _read_stream(ole, n) is not None)
             return {name: _decrypt_xls_workbook(password, open_info, workbook)}
-        if app == _LegacyApp.PPT:
-            return self._decrypt_ppt_streams(ole, password, open_info)
         return {}
 
-    def _decrypt_ppt_streams(self, ole: olefile.OleFileIO, password: str, open_info: _Rc4Open) -> dict[str, bytes]:
-        """Decrypt the PowerPoint Document stream and clear the CurrentUser encryption token."""
-        current_user = _read_stream(ole, _CURRENT_USER)
-        ppt = _read_stream(ole, _PPT_DOCUMENT)
-        if current_user is None or ppt is None:
-            return {}
-        chain = _ppt_build_chain(current_user, ppt)
-        if chain is None:
-            return {}
-        # headerToken 0xE391C05F marks the document as SHOULD-NOT-be-encrypted ([MS-PPT] Section 2.3.2).
-        clean_current_user = bytearray(current_user)
-        if len(clean_current_user) >= _CURRENTUSER_HEADER_TOKEN_OFFSET + 4:
-            struct.pack_into("<I", clean_current_user, _CURRENTUSER_HEADER_TOKEN_OFFSET, _CURRENTUSER_TOKEN_PLAIN)
-        return {_CURRENT_USER: bytes(clean_current_user), _PPT_DOCUMENT: _decrypt_ppt_document(password, open_info, chain, ppt)}
+    def _decrypt_ppt(self, ole: olefile.OleFileIO, path: Path, out: Path, password: str) -> None:
+        """Decrypt a presentation to ``out`` ([MS-PPT] Section 2.3.7).
+
+        Every encrypted part is restored: the persist objects of the PowerPoint
+        Document stream, the images of the ``Pictures`` stream, and the two property-set
+        streams held in ``EncryptedSummary``. The output is a rebuilt compound file,
+        because the streams change size and ``EncryptedSummary`` is replaced by the
+        streams it contained.
+        """
+        current_user, ppt = _ppt_streams(ole)
+        open_info = self._ppt_open_info(ole)
+        if open_info is None:
+            msg = "the presentation is not encrypted: there is nothing to decrypt"
+            raise ValueError(msg)
+        used = self._pick_legacy_password(open_info, _LegacyApp.PPT, password)
+        with _reading("encrypted presentation"):
+            chain = _ppt_build_chain(current_user, ppt)
+            plain, edit_offset = _ppt_rebuild_plain(_ppt_decrypt_objects(used, open_info, chain, ppt), chain)
+            edits: dict[str, bytes | None] = {_CURRENT_USER: _ppt_plain_current_user(current_user, edit_offset), _PPT_DOCUMENT: plain}
+            edits.update(self._ppt_side_stream_edits(ole, used, open_info))
+        shutil.copyfile(str(path), str(out))
+        _write_container(path, out, edits)
+
+    def _ppt_side_stream_edits(self, ole: olefile.OleFileIO, password: str, open_info: _Rc4Open) -> dict[str, bytes | None]:
+        """Decrypt the ``Pictures`` stream and turn ``EncryptedSummary`` back into its property-set streams."""
+        edits: dict[str, bytes | None] = {}
+        for name in (_PPT_PICTURES, _PPT_ENCRYPTED_SUMMARY):
+            actual = _resolve_stream(ole, [name])
+            if actual is None:
+                continue
+            data = _read_stream(ole, actual)
+            if data is None:
+                msg = f"{name} stream cannot be read"
+                raise UnreadableFileError(msg)
+            if name == _PPT_PICTURES:
+                edits[actual[0]] = _ppt_decrypt_pictures(password, open_info, data)
+            else:
+                edits[actual[0]] = None
+                edits.update(_ppt_decrypt_summary(password, open_info, data))
+        return edits
 
     # --- Legacy bypass ---------------------------------------------------------
 
-    def _bypass_edits(self, path: Path, app: str | None, *, remove_signatures: bool = False) -> dict[str, bytes]:
-        """Compute same-size stream overrides that clear removable protection.
+    def _bypass_edits(self, path: Path, app: str | None, *, remove_signatures: bool = False) -> dict[str, bytes | None]:
+        """Compute the stream edits that clear removable protection.
 
-        Combines the app-specific protection strip with the app-independent VBA project
-        lock strip (a macro project can live in a .doc/.xls/.ppt alike), plus -- when
-        ``remove_signatures`` is set -- the legacy digital-signature strip.
+        Combines the app-specific protection strip with the VBA project lock strip (a
+        macro project can live in a .doc/.xls/.ppt alike), plus -- when
+        ``remove_signatures`` is set -- deletion of the digital signatures. A value of
+        ``None`` deletes the entry.
         """
-        edits: dict[str, bytes] = {}
+        edits: dict[str, bytes | None] = {}
         with olefile.OleFileIO(str(path)) as ole:
+            if _rights_managed_streams(ole, _stream_names(ole)):
+                msg = "rights-managed (IRM) protection cannot be removed: the content is encrypted with a key held by the rights-management server"
+                raise NotImplementedError(msg)
             if app == _LegacyApp.XLS:
                 edits.update(self._bypass_xls(ole))
             elif app == _LegacyApp.DOC:
                 edits.update(self._bypass_doc(ole))
             elif app == _LegacyApp.PPT:
                 edits.update(self._bypass_ppt(ole))
+            elif app == _LegacyApp.MPP:
+                self._bypass_mpp(ole)
             edits.update(self._bypass_vba(ole))
             if remove_signatures:
                 logger.debug("bypass: removing digital signatures")
                 edits.update(self._bypass_signatures(ole))
         for stream_path, data in edits.items():
-            logger.debug("bypass edit: stream=%s size=%d bytes", stream_path, len(data))
+            logger.debug("bypass edit: stream=%s %s", stream_path, "deleted" if data is None else f"{len(data)} bytes")
         return edits
 
-    def _bypass_signatures(self, ole: olefile.OleFileIO) -> dict[str, bytes]:
-        """Zero the legacy ``_signatures`` stream so the digital signature no longer validates.
+    def _bypass_signatures(self, ole: olefile.OleFileIO) -> dict[str, bytes | None]:
+        """Delete the ``_signatures`` stream and the ``_xmlsignatures`` storage of a binary document.
 
-        olefile can only overwrite a CFB stream in place (same size), not delete it, so
-        the stream is filled with zeros -- the signature blob is destroyed and the
-        integrity claim drops, though an empty ``_signatures`` stream remains. A file
-        with no such stream yields no edit (a plain no-op).
+        Both carry nothing but the signatures ([MS-OFFCRYPTO] Section 2.5.1 / 2.5.2), so
+        removing the entries leaves an ordinary unsigned document. A file with neither
+        yields no edit.
         """
-        data = _read_stream(ole, _SIGNATURES)
-        if data is None:
-            return {}
-        return {_SIGNATURES: bytes(len(data))}
+        edits: dict[str, bytes | None] = {}
+        for name in (_SIGNATURES, _XML_SIGNATURES):
+            actual = _resolve_stream(ole, [name])
+            if actual is not None:
+                edits[actual[0]] = None
+        return edits
 
-    def _bypass_ppt(self, ole: olefile.OleFileIO) -> dict[str, bytes]:
-        """Strip the PowerPoint ModifyPasswordAtom (same-size, empties the modify password)."""
+    def _bypass_ppt(self, ole: olefile.OleFileIO) -> dict[str, bytes | None]:
+        """Delete the ModifyPasswordAtom and clear the VBA project lock of a presentation.
+
+        Both live inside the PowerPoint Document stream, so a presentation that is
+        still encrypted has to be decrypted first.
+        """
         if self._ppt_open_info(ole) is not None:
-            return {}  # open-encrypted: decrypt before the atom is readable
-        ppt = _read_stream(ole, _PPT_DOCUMENT)
-        if ppt is None:
+            msg = "the presentation is encrypted with an open password; decrypt it first -- a modify password or VBA project lock inside the encrypted stream cannot be removed in place"
+            raise NotImplementedError(msg)
+        with _reading("PowerPoint Document stream"):
+            current_user, ppt = original = _ppt_streams(ole)
+            atom = _ppt_find_modify_password(ppt, _ppt_build_chain(current_user, ppt))
+            if atom is not None and atom.length:
+                logger.debug("bypass ppt: deleting ModifyPasswordAtom")
+                current_user, ppt = _ppt_strip_modify_password(current_user, ppt, atom)
+            cleared = _ppt_clear_vba(current_user, ppt)
+            if cleared is not None:
+                logger.debug("bypass ppt: clearing the VBA project lock in the VbaProjectStg record")
+                current_user, ppt = cleared
+        if (current_user, ppt) == original:
             return {}
-        atom = _ppt_find_modify_password(ppt)
-        if atom is None:
-            return {}
-        logger.debug("bypass ppt: stripping ModifyPasswordAtom")
-        return {_PPT_DOCUMENT: _ppt_strip_modify_password(ppt, atom)}
+        return {_CURRENT_USER: current_user, _PPT_DOCUMENT: ppt}
 
-    def _bypass_vba(self, ole: olefile.OleFileIO) -> dict[str, bytes]:
-        """Strip the embedded VBA project lock by rewriting the PROJECT stream ([MS-OVBA])."""
-        project_path = _find_project_stream(ole)
-        if project_path is None:
-            return {}
-        raw = _read_stream(ole, project_path)
-        if raw is None:
-            return {}
-        modified = _clear_vba_protection(raw)
-        if modified is None:
-            return {}
-        logger.debug("bypass vba: clearing DPB/CMG/GC protection in PROJECT stream")
-        return {"/".join(project_path): modified}
+    def _bypass_vba(self, ole: olefile.OleFileIO) -> dict[str, bytes | None]:
+        """Clear the lock of every VBA project stored as a compound-file storage ([MS-OVBA])."""
+        edits: dict[str, bytes | None] = {}
+        with _reading("VBA project"):
+            projects = _cfb_vba_projects(ole)
+        for project in projects:
+            cleared = vba.clear_project_protection(project.stream)
+            if cleared is not None and project.path is not None:
+                logger.debug("bypass vba: clearing CMG/DPB/GC in %s", project.path)
+                edits[project.path] = cleared
+        return edits
 
     def _bypass_xls(self, ole: olefile.OleFileIO) -> dict[str, bytes]:
         """Strip removable Workbook protection, decoding XOR obfuscation first if present."""

@@ -287,55 +287,57 @@ def test_sttbf_assoc_write_reservation_readable() -> None:
     assert O._sttbf_assoc_string(word_document, table, 0x11) == "letmein"
 
 
-# --- Item 10: .ppt ModifyPasswordAtom (RT_CString 0x0FBA, recInstance 0x003) ----
+# --- Item 10: .ppt ModifyPasswordAtom ([MS-PPT] Section 2.4.7) -------------------
 
 
-def _ppt_rh(rec_ver: int, rec_instance: int, rec_type: int, rec_len: int) -> bytes:
-    return struct.pack("<HHI", (rec_instance << 4) | rec_ver, rec_type, rec_len)
-
-
-def _ppt_with_modify_password(password: str) -> bytes:
-    body = password.encode("utf-16-le")
-    atom = _ppt_rh(0x0, 0x003, 0x0FBA, len(body)) + body
-    tag = _ppt_rh(0xF, 0x000, 0x1388, len(atom)) + atom  # a container (recVer=0xF)
-    return _ppt_rh(0xF, 0x000, 0x03E8, len(tag)) + tag  # DocumentContainer-like
-
-
-def test_ppt_modify_password_read_and_stripped() -> None:
-    ppt = _ppt_with_modify_password("topsecret")
-    found = O._ppt_find_modify_password(ppt)
+def test_ppt_modify_password_read_and_stripped(tmp_path: Path) -> None:
+    # A real PowerPoint 2003 deck with a modify password. PowerPoint encrypts such a deck
+    # under its built-in default password, so the atom is reached through a decrypt.
+    plain = tmp_path / "plain.ppt"
+    HANDLER.decrypt(_corpus("ppt-modify-2003.ppt"), plain, "")
+    with olefile.OleFileIO(str(plain)) as ole:
+        current_user, ppt = O._ppt_streams(ole)
+    found = O._ppt_find_modify_password(ppt, O._ppt_build_chain(current_user, ppt))
     assert found is not None
-    assert found.password == "topsecret"
-    stripped = O._ppt_strip_modify_password(ppt, found)
-    assert len(stripped) == len(ppt)  # same-size edit for the in-place writer
-    after = O._ppt_find_modify_password(stripped)
-    assert after is not None
-    assert after.password == "\x00" * len("topsecret")  # password bytes cleared
+    assert found.password == "Modify1234_"
+    new_user, stripped = O._ppt_strip_modify_password(current_user, ppt, found)
+    # The record is deleted, not blanked: the stream shrinks by its header and body.
+    assert len(stripped) == len(ppt) - 8 - found.length
+    assert O._ppt_find_modify_password(stripped, O._ppt_build_chain(new_user, stripped)) is None
+    assert "Modify1234_".encode("utf-16-le") not in stripped
 
 
-# --- Item 3: VBA project lock strip (PROJECT stream, same-size) -----------------
-
-# A real PROJECT stream (ID from [MS-OVBA] Section 3.1.6; DPB is the reproducible
-# hash-case vector B from vba-project-password.md Section 7).
-_PROJECT_STREAM = b'ID="{917DED54-440B-4FD1-A5C1-74ACF261E600}"\r\nCMG="0705D8E3D8EDDBF1DBF1DBF1DBF1"\r\nDPB="ABA907551A721A72E58E1B720BA11E90F33273CEBFD8361EBFE81C9567CBE16B5639865DDB"\r\nGC="1517CAF1D6F9D7F9D706"\r\n'
+# --- Item 3: VBA project lock strip (PROJECT stream) ----------------------------
 
 
-def test_vba_project_strip_is_same_size_and_clears_state() -> None:
-    modified = O._clear_vba_protection(_PROJECT_STREAM)
+def _real_project_stream(rel: str) -> bytes:
+    with olefile.OleFileIO(str(CORPUS.parent / rel)) as ole:
+        return ole.openstream(["_VBA_PROJECT_CUR", "PROJECT"]).read()
+
+
+def _protection_payloads(project: bytes) -> dict[str, bytes]:
+    lines = project.decode("latin-1").split("[", 1)[0].splitlines()
+    return {line.split("=")[0]: vba.decode_data_encryption(line.split('"')[1]) for line in lines if line.split("=")[0] in ("CMG", "DPB", "GC")}
+
+
+def test_vba_project_strip_clears_state() -> None:
+    # The PROJECT stream of a real Excel 2003 workbook whose project is locked for viewing.
+    locked = _real_project_stream("protected/47034.xls")
+    assert _protection_payloads(locked)["CMG"] == bytes.fromhex("05000000")
+    modified = vba.clear_project_protection(locked)
     assert modified is not None
-    # Same size so olefile.write_stream can store it in place.
-    assert len(modified) == len(_PROJECT_STREAM)
-    # DPB is renamed to DPx (the VBE can no longer find the password state).
-    assert b'DPx="' in modified
-    assert b'DPB="' not in modified
-    # CMG re-encodes to a cleared protection state (no fUserProtected/fHostProtected/fVBEProtected).
-    text = modified.decode("latin-1")
-    cmg_hex = next(line for line in text.splitlines() if line.startswith("CMG=")).split('"')[1]
-    assert vba.decode_data_encryption(cmg_hex) == b"\x00\x00\x00\x00"
+    # The three values are the ones the VBA editor writes for an unprotected project;
+    # no key is renamed, so the editor reads all three.
+    assert _protection_payloads(modified) == {"CMG": b"\x00\x00\x00\x00", "DPB": b"\x00", "GC": b"\xff"}
+    assert b"DPx" not in modified
+    assert not vba.read_project_protection(modified).locked
 
 
 def test_vba_project_strip_none_when_no_protection() -> None:
-    assert O._clear_vba_protection(b'ID="{00000000-0000-0000-0000-000000000000}"\r\n') is None
+    # A real unlocked project: all three lines are present, in their unprotected state.
+    unlocked = _real_project_stream("lab/o2003_OFFICE11_SAMPLES_SOLVSAMP.XLS")
+    assert _protection_payloads(unlocked) == {"CMG": b"\x00\x00\x00\x00", "DPB": b"\x00", "GC": b"\xff"}
+    assert vba.clear_project_protection(unlocked) is None
 
 
 # --- Guard: existing modern/RC4 decrypt still yields a valid container -----------

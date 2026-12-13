@@ -5,8 +5,10 @@ This module handles the *VBA project* password -- the "Lock project for viewing"
 toggle in the VBE (Alt+F11 -> Tools -> VBAProject Properties -> Protection). It
 is **not** the document-open password and protects nothing at the data level:
 the macro source is stored compressed-but-unencrypted, so the fastest recovery
-is almost always a bypass (see :func:`unprotected_project_state`), then a
+is almost always a bypass (see :func:`clear_project_protection`), then a
 cleartext decode, and only as a last resort a crack of the SHA-1 verifier.
+:func:`read_project_protection` is the one place that decides whether a project
+is locked, and how.
 
 Three protection lines in the INI-style ``PROJECT`` stream carry obfuscated
 values as double-quoted uppercase-hex strings, all wrapped by the single
@@ -32,6 +34,9 @@ installs. There is no UTF-16 anywhere in this scheme.
 from __future__ import annotations
 
 import logging
+import re
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import Final
 
 from office_password_toolkit.crypto.hashes import digest as _digest
@@ -59,6 +64,33 @@ _RESERVED: Final = 0xFF  # Struct byte 0; MUST be 0xFF, ignored on read.
 _TERMINATOR: Final = 0x00  # Struct byte 28; MUST be 0x00.
 _KEY_LEN: Final = 4  # The 4-byte Key acts as the salt.
 _HASH_LEN: Final = 20  # SHA-1 digest length ([RFC3174]).
+
+# --- PROJECT stream protection properties ([MS-OVBA] Section 2.3.1.15-17) ---
+
+_KEY_CMG: Final = "CMG"  # ProjectProtectionState
+_KEY_DPB: Final = "DPB"  # ProjectPassword
+_KEY_GC: Final = "GC"  # ProjectVisibilityState
+_KEY_ID: Final = "ID"  # ProjectId, the CLSID whose checksum is ProjKey
+_PROTECTION_KEYS: Final = (_KEY_CMG, _KEY_DPB, _KEY_GC)
+_STATE_LEN: Final = 4  # ProjectProtectionState is a 4-byte little-endian bitfield.
+_STATE_USER: Final = 0x01  # fUserProtected
+_STATE_HOST: Final = 0x02  # fHostProtected
+_STATE_VBE: Final = 0x04  # fVBEProtected
+_STATE_MASK: Final = _STATE_USER | _STATE_HOST | _STATE_VBE  # the 29 reserved bits MUST be ignored.
+_NO_PASSWORD: Final = b"\x00"  # ProjectPassword data of a project without a password.
+_VISIBLE: Final = 0xFF  # ProjectVisibilityState: the project is visible (the default).
+_FLAG_LEN: Final = 1  # ProjectVisibilityState is one byte.
+# Data Encryption framing ([MS-OVBA] Section 2.4.3.1): Seed, VersionEnc and ProjKeyEnc,
+# then (Seed AND 6)/2 ignored bytes, then the 4-byte length, then the data.
+_WRAPPER_HEADER_LEN: Final = 3
+_WRAPPER_LENGTH_LEN: Final = 4
+# Seed used when writing cleared values. Any byte is valid; this one has (Seed AND 6) = 0,
+# so no ignored bytes are emitted and the values are as short as the format allows.
+_CLEAR_SEED: Final = 0xA9
+# One ``Key=value`` property line; the first ``[section]`` line ends the properties block.
+_PROPERTY_LINE: Final = re.compile(rb"^([A-Za-z0-9_]+)=(.*?)[ \t]*$")
+_QUOTED_VALUE: Final = re.compile(rb'^"([^"]*)"$')
+_SECTION_OPEN: Final = b"["
 
 
 # --- ProjKey checksum ([MS-OVBA] Section 2.4.3.1) ---
@@ -331,10 +363,9 @@ def unprotected_project_state() -> str:
     * ``GC``  -> visibility flag ``0xFF`` (project visible, [MS-OVBA] Section 2.3.1.17).
 
     The values are encoded with the all-zero-CLSID ProjKey (``0xAC``), matching the
-    hash-case convention. For a bypass on a specific target that keeps its real
-    CLSID, re-encode each payload with ``encode_data_encryption(payload, seed,
-    project_key(real_id))``, or simply copy a known-unprotected triple / rename the
-    ``DPB`` key so the parser fails open.
+    hash-case convention. To clear the lock of an actual ``PROJECT`` stream, which
+    keeps its own CLSID and therefore its own ProjKey, use
+    :func:`clear_project_protection`.
     """
     proj_key = project_key(_ALL_ZERO_CLSID)
     seed = 0xAB  # Any value works; fixed for deterministic output.
@@ -342,3 +373,218 @@ def unprotected_project_state() -> str:
     dpb = encode_data_encryption(b"\x00", seed, proj_key)
     gc = encode_data_encryption(b"\xff", seed, proj_key)
     return f'CMG="{cmg}"\nDPB="{dpb}"\nGC="{gc}"'
+
+
+# --- Project protection state ([MS-OVBA] Section 2.3.1.15-17) ---
+
+
+class PasswordStorage(StrEnum):
+    """How the ``DPB`` property stores the project password ([MS-OVBA] Section 2.3.1.16)."""
+
+    NONE = "none"  # the single 0x00 byte: the project has no password
+    HASH = "hash"  # a 29-byte Password Hash Data Structure (salted SHA-1)
+    PLAINTEXT = "plaintext"  # the NUL-terminated password itself, in the project code page
+
+
+@dataclass(frozen=True)
+class ProjectProtection:
+    """The decoded ``CMG`` / ``DPB`` / ``GC`` state of one ``PROJECT`` stream.
+
+    ``state`` holds the three defined ProjectProtectionState bits. ``damaged`` names
+    every protection property whose value is present but does not decode to the
+    structure the specification requires; the VBA editor refuses to open such a
+    project ("project is unviewable"), so it counts as locked.
+    """
+
+    state: int = 0
+    password: PasswordStorage = PasswordStorage.NONE
+    plaintext: bytes = b""
+    hash_key: bytes = b""
+    hash_digest: bytes = b""
+    visible: bool = True
+    damaged: tuple[str, ...] = ()
+
+    @property
+    def locked(self) -> bool:
+        """Whether anything stands between the user and the macro source.
+
+        An unprotected project is exactly: no protection bit set, the no-password
+        sentinel, and the visible flag. Everything else is a lock.
+        """
+        return bool(self.state) or self.password is not PasswordStorage.NONE or not self.visible or bool(self.damaged)
+
+    def hash_line(self) -> str | None:
+        """Return the ``<sha1hex>:<keyhex>`` line for hashcat ``-m 110 --hex-salt``, or ``None`` without a hash."""
+        if self.password is not PasswordStorage.HASH:
+            return None
+        return f"{self.hash_digest.hex()}:{self.hash_key.hex()}"
+
+    def unified_line(self) -> str | None:
+        """Return the self-describing ``$office-vba$*sha1*<hash>*<salt>`` line, or ``None`` without a hash."""
+        if self.password is not PasswordStorage.HASH:
+            return None
+        return f"$office-vba$*sha1*{self.hash_digest.hex()}*{self.hash_key.hex()}"
+
+    def plaintext_password(self, codepage: str = _DEFAULT_CODEPAGE) -> str | None:
+        """Return a password stored in clear, decoded from ``codepage``, or ``None`` when there is none.
+
+        The bytes are MBCS in the project's ``PROJECTCODEPAGE``; :attr:`plaintext`
+        keeps them verbatim for callers that know a different code page applies.
+        """
+        if self.password is not PasswordStorage.PLAINTEXT:
+            return None
+        return self.plaintext.decode(codepage, errors="replace")
+
+    def describe(self) -> str:
+        """Summarise the lock in words, naming each part that is set."""
+        parts = [name for bit, name in ((_STATE_USER, "fUserProtected"), (_STATE_HOST, "fHostProtected"), (_STATE_VBE, "fVBEProtected")) if self.state & bit]
+        if self.password is PasswordStorage.HASH:
+            parts.append("SHA-1 password hash")
+        if self.password is PasswordStorage.PLAINTEXT:
+            parts.append("password stored in clear")
+        if not self.visible:
+            parts.append("project hidden")
+        parts.extend(f"{key} value does not decode" for key in self.damaged)
+        return ", ".join(parts) if parts else "not protected"
+
+
+def _decode_checked(hex_str: str) -> bytes:
+    """Decode a Data Encryption value, enforcing the framing of [MS-OVBA] Section 2.4.3.3.
+
+    ``Version`` (``Seed XOR VersionEnc``) MUST be 2 and ``Length`` MUST equal the
+    number of data bytes that follow it.
+
+    Raises:
+        ValueError: If the text is not hex, is too short, or breaks either rule.
+
+    """
+    enc = bytes.fromhex(hex_str)
+    if len(enc) < _WRAPPER_HEADER_LEN or enc[0] ^ enc[1] != _VERSION:
+        msg = "not a version 2 Data Encryption structure"
+        raise ValueError(msg)
+    framing = _WRAPPER_HEADER_LEN + (enc[0] & 6) // 2 + _WRAPPER_LENGTH_LEN
+    try:
+        payload = decode_data_encryption(hex_str)
+    except IndexError as exc:
+        msg = "Data Encryption structure is shorter than its length field"
+        raise ValueError(msg) from exc
+    if len(enc) != framing + len(payload):
+        msg = "Data Encryption length field does not match the data that follows"
+        raise ValueError(msg)
+    return payload
+
+
+def _project_properties(project_stream: bytes) -> list[tuple[int, str, bytes]]:
+    """Return ``(line_index, KEY, raw_value)`` for each line of the leading properties block.
+
+    The ``PROJECT`` stream opens with the ProjectProperties block ([MS-OVBA] Section
+    2.3.1.1); the first ``[section]`` line (``[Host Extender Info]``, ``[Workspace]``)
+    ends it. Lines in those later sections are module window records and are never
+    protection properties, whatever their key.
+    """
+    found: list[tuple[int, str, bytes]] = []
+    for index, line in enumerate(project_stream.splitlines()):
+        if line.startswith(_SECTION_OPEN):
+            break
+        match = _PROPERTY_LINE.match(line)
+        if match is not None:
+            found.append((index, match.group(1).decode("ascii").upper(), match.group(2)))
+    return found
+
+
+def _decode_property(raw_value: bytes) -> bytes:
+    """Decode one double-quoted Data Encryption property value."""
+    quoted = _QUOTED_VALUE.match(raw_value)
+    if quoted is None:
+        msg = "property value is not a double-quoted string"
+        raise ValueError(msg)
+    return _decode_checked(quoted.group(1).decode("ascii"))
+
+
+def _password_fields(data: bytes | None) -> tuple[PasswordStorage, bytes, bytes, bytes] | None:
+    """Classify decoded ``DPB`` data as ``(storage, plaintext, key, digest)``; ``None`` when it is neither form."""
+    if data is None or data == _NO_PASSWORD:
+        return PasswordStorage.NONE, b"", b"", b""
+    parsed = parse_password_hash_structure(data)
+    if parsed is not None:
+        return PasswordStorage.HASH, b"", parsed[0], parsed[1]
+    if data.endswith(_NO_PASSWORD) and data.index(_NO_PASSWORD) == len(data) - 1:
+        return PasswordStorage.PLAINTEXT, data[:-1], b"", b""
+    return None
+
+
+def read_project_protection(project_stream: bytes) -> ProjectProtection:
+    """Decode the protection state of a ``PROJECT`` stream ([MS-OVBA] Section 2.3.1.15-17).
+
+    This is the single decision point for "is this project locked, and how": gate
+    detection, hash extraction and lock removal all read the same result. A property
+    that is absent takes its unprotected default (no bits, no password, visible).
+    """
+    decoded: dict[str, bytes] = {}
+    damaged: list[str] = []
+    for _, key, raw_value in _project_properties(project_stream):
+        if key not in _PROTECTION_KEYS or key in decoded or key in damaged:
+            continue
+        try:
+            decoded[key] = _decode_property(raw_value)
+        except ValueError:
+            damaged.append(key)
+
+    state_data = decoded.get(_KEY_CMG, bytes(_STATE_LEN))
+    if len(state_data) != _STATE_LEN:
+        damaged.append(_KEY_CMG)
+    fields = _password_fields(decoded.get(_KEY_DPB))
+    if fields is None:
+        damaged.append(_KEY_DPB)
+        fields = (PasswordStorage.NONE, b"", b"", b"")
+    visibility = decoded.get(_KEY_GC, bytes([_VISIBLE]))
+    if len(visibility) != _FLAG_LEN:
+        damaged.append(_KEY_GC)
+    protection = ProjectProtection(
+        state=int.from_bytes(state_data[:_STATE_LEN], "little") & _STATE_MASK,
+        password=fields[0],
+        plaintext=fields[1],
+        hash_key=fields[2],
+        hash_digest=fields[3],
+        visible=len(visibility) != _FLAG_LEN or visibility[0] == _VISIBLE,
+        damaged=tuple(damaged),
+    )
+    logger.debug("project protection: %s", protection.describe())
+    return protection
+
+
+def _stream_project_key(properties: list[tuple[int, str, bytes]]) -> int:
+    """Return ProjKey for a stream: the checksum of its ``ID`` CLSID ([MS-OVBA] Section 2.4.3.1).
+
+    Falls back to the all-zero CLSID's key when the stream has no well-formed ``ID``.
+    """
+    for _, key, raw_value in properties:
+        quoted = _QUOTED_VALUE.match(raw_value)
+        if key == _KEY_ID and quoted is not None and quoted.group(1).isascii():
+            return project_key(quoted.group(1).decode("ascii"))
+    return project_key(_ALL_ZERO_CLSID)
+
+
+def clear_project_protection(project_stream: bytes) -> bytes | None:
+    """Return ``project_stream`` rewritten to the unprotected state, or ``None`` when it is not locked.
+
+    The ``CMG`` / ``DPB`` / ``GC`` lines of the properties block are replaced by the
+    three values the VBA editor writes for an unprotected project: no protection
+    bit, the no-password sentinel, and the visible flag ([MS-OVBA] Section
+    2.3.1.15-17), encoded with the stream's own ProjKey. Every other byte is kept;
+    the result is usually shorter than the input because a password hash is 28
+    bytes longer than the sentinel.
+    """
+    if not read_project_protection(project_stream).locked:
+        return None
+    properties = _project_properties(project_stream)
+    proj_key = _stream_project_key(properties)
+    newline = b"\r\n" if b"\r\n" in project_stream else b"\n"
+    values = ((_KEY_CMG, bytes(_STATE_LEN)), (_KEY_DPB, _NO_PASSWORD), (_KEY_GC, bytes([_VISIBLE])))
+    cleared = [f'{key}="{encode_data_encryption(data, _CLEAR_SEED, proj_key)}"'.encode("ascii") + newline for key, data in values]
+
+    replaced = {index for index, key, _ in properties if key in _PROTECTION_KEYS}
+    first = min(replaced)
+    lines = project_stream.splitlines(keepends=True)
+    kept_after = [line for index, line in enumerate(lines[first:], start=first) if index not in replaced]
+    return b"".join([*lines[:first], *cleared, *kept_after])

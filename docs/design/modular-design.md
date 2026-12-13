@@ -258,7 +258,7 @@ The CLI `--format` flag selects which to output: `hashcat` (default) or `opt`.
 flowchart LR
   DEFAULT["1. DEFAULT\nTry VelvetSweatshop\n/01Hannes Ruescher/01"] --> READ["2. READ\nCleartext password\nin file bytes"]
   READ --> DECODE["3. DECODE\nReverse obfuscation\n(XOR, Jet, DPB, PST)"]
-  DECODE --> BYPASS["4. BYPASS\nVBA lock: DPB→DPx\nread source directly"]
+  DECODE --> BYPASS["4. BYPASS\nVBA lock: reset CMG/DPB/GC\nread source directly"]
   BYPASS --> STRIP["5. STRIP\nDelete XML element\nor zero binary record"]
   STRIP --> COLLIDE["6. COLLIDE\n16/32-bit verifier\nPST CRC-32"]
   COLLIDE --> KEYSPACE["7. KEYSPACE\nRC4-40 bit key brute\n(2^40 search)"]
@@ -290,7 +290,7 @@ flowchart LR
 | `opt advanced extract file.xlsx` | Experts | Extract hash in a specific format (hashcat, unified, json). |
 | `opt advanced decode file.xls` | Experts | Reverse XOR/Jet/PST/VBA obfuscation explicitly. |
 | `opt advanced collide file.xls` | Experts | Find a colliding password for 16/32-bit verifiers. |
-| `opt advanced bypass file.xlsm` | Experts | VBA project lock bypass (DPB rename, source read). |
+| `opt advanced bypass file.xlsm` | Experts | VBA project lock bypass (CMG/DPB/GC reset to the unprotected state, source read). |
 | `opt advanced strip file.xlsx -o out.xlsx` | Experts | Delete specific protection elements, write clean copy. |
 | `opt advanced decrypt file.docx -p <pw>` | Experts | Decrypt with a known password. |
 | `opt advanced verify file.xlsx -p <pw>` | Experts | Test a password against a specific gate without decrypting. |

@@ -195,9 +195,9 @@ What Python code needs to extract for each gate — field names, types, location
 
 #### 🟡 VBA Project Lock
 
-- **Location (binary):** VBA storage → `PROJECT` stream (INI-style text), referenced by `VBAInfoAtom.persistIdRef` ([MS-PPT] §2.4.11)
+- **Location (binary):** not a storage of the compound file. `DocumentContainer` → `DocInfoListContainer` → `VBAInfoContainer` (0x03FF) → `VBAInfoAtom.persistIdRef` ([MS-PPT] §2.4.11) is looked up in the persist object directory and leads to a `VbaProjectStg` record (recType 0x1011, [MS-PPT] §2.10.40) in the `PowerPoint Document` stream. With `recInstance` 1 the record body is a 4-byte `decompressedSize` and a zlib stream; inflated, it is a compound file with the `PROJECT` stream (INI-style text) at its root
 - **Location (OOXML):** `ppt/vbaProject.bin` (embedded OLE/CFB) → `PROJECT` stream
-- **Gate active when:** `DPB=` line exists with length > the no-password sentinel (single 0x00 byte before obfuscation)
+- **Gate active when:** the decoded `CMG` has a protection bit set, the decoded `DPB` is anything other than the no-password sentinel (a single 0x00 byte), or the decoded `GC` is not 0xFF. Every project has all three lines, so their presence alone is not a lock
 - **Extract:** `ID=` line (CLSID GUID for ProjKey derivation); `DPB=` hex string (decode with [MS-OVBA] §2.4.3); `CMG=` hex string (protection state); `GC=` hex string (visibility)
 
 #### ⚪ Digital Signature
@@ -313,7 +313,7 @@ An atom record inside `PP10DocBinaryTagExtension` that stores the modify passwor
 | 0 | 8 | `rh` | RecordHeader | recVer=0x0, recInstance=0x003, recType=0x0FBA, recLen <= 510 and MUST be even |
 | 8 | variable | `modifyPassword` | PrintableUnicodeString (UTF-16LE) | Password in cleartext. Length in bytes = rh.recLen. Character count = rh.recLen / 2. Max 255 characters |
 
-- **Disambiguation from other RT_CString records:** the `recInstance` field distinguishes the `ModifyPasswordAtom` (recInstance = 0x003) from other RT_CString atom records (e.g., UserDateAtom = 0x000, HeaderAtom = 0x001, FooterAtom = 0x002, SoundIdAtom = 0x003 but in SoundContainer context). The containing `PP10DocBinaryTagExtension` structure determines the semantic meaning.
+- **Disambiguation from other RT_CString records:** the header does not identify the atom. `recInstance` 0x003 is shared with the `LocationAtom` of a hyperlink ([MS-PPT] §2.10.20) and the `ClipboardNameAtom` of an embedded object ([MS-PPT] §2.10.15), both `RT_CString` with `recVer` 0x0. Only the position decides: the `ModifyPasswordAtom` is a direct child of the `PP10DocBinaryTagExtension` data blob, reached by the container path below. A scan of the stream for the header reports a hyperlink target as a modify password.
 - **Container path:** `DocumentContainer` → `docInfoList` (DocInfoListContainer) → DocProgTagsContainer → DocProgBinaryTagContainer → PP10DocBinaryTagExtension (identified by tagName = `"___PPT10"`) → `ModifyPasswordAtom`.
 - **PrintableUnicodeString** ([MS-PPT] §2.2.23): an array of UTF-16LE characters where each character MUST have a value >= 0x0020 and <= 0x007E, or >= 0x00A0.
 
@@ -405,7 +405,13 @@ Per [MS-PPT] §2.3.7, an encrypted `.ppt` file has the following layout constrai
 - **Pictures Stream**: entirely encrypted.
 - **Summary Info Stream / Document Summary Info Stream**: when `fDocProps` is not set in `data.EncryptionHeader.Flags`, the Summary Info Stream must not exist and the Encrypted Summary Info Stream must exist instead; the Document Summary Info Stream should exist but must be empty. When `fDocProps` is set, both streams are unencrypted.
 
-Persist objects in the `PowerPoint Document` stream are decrypted using the persist object identifier as the block number for key derivation [MS-PPT] §2.3.7. The range of bytes to decrypt starts at the persist object's file offset and extends for 8 + rh.recLen bytes. Pictures Stream entries use block number zero [MS-PPT] §2.3.7.
+Persist objects in the `PowerPoint Document` stream are decrypted using the persist object identifier as the block number for key derivation [MS-PPT] §2.3.7. The range of bytes to decrypt starts at the persist object's file offset and extends for 8 + rh.recLen bytes, where `recLen` is read from the object's own decrypted header; the distance to the next object is not a substitute, because objects need not be stored in directory order. The `CryptSession10Container` is the persist object named by `encryptSessionPersistIdRef`; record types cannot be recognised from headers that are still encrypted.
+
+The `Pictures` stream is an array of OfficeArt blip records ([MS-ODRAW] §2.2.23). Every field of a record is encrypted as a run of its own under block number zero, so the cipher restarts at each field boundary: the 8-byte record header, each 16-byte UID (two when the low bit of `recInstance` is set), the 34-byte metafile header (EMF, WMF, PICT) or the 1-byte tag (JPEG, PNG, DIB, TIFF), and the image data.
+
+The `EncryptedSummary` stream ([MS-OFFCRYPTO] §2.3.5.4) opens with the offset and size of its descriptor array. That 8-byte header and the array are each encrypted as their own run under block number zero. Each descriptor names one stream (`\005SummaryInformation`, `\005DocumentSummaryInformation`) with its offset, size and block number; the stream's bytes are encrypted under that block number. Decrypting a presentation means writing these streams back into the compound file and removing `EncryptedSummary`, which changes the file's directory.
+
+A 40-bit `$oldoffice$3` hash line can carry 32 ciphertext bytes that hashcat decrypts with the block-1 key to reject false positives. In a `.ppt` that is the start of persist object 1, at whatever offset the persist directory gives it, not the start of the stream.
 
 #### Modify password in `.ppt`: cleartext UTF-16LE
 

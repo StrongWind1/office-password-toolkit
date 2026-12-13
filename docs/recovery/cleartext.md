@@ -196,23 +196,24 @@ The spec confirms this is cleartext storage:
 
 > "Document write protection methods 1 and 3 both embed the password in plaintext into the file. [...] the password can be extracted with little difficulty. Document write protection is not considered to be a security mechanism." — [MS-OFFCRYPTO] SS4.1.4
 
-The modify password lives in a `ModifyPasswordAtom` record inside the `PP10DocBinaryTagExtension` container. The record uses type `RT_CString` (0x0FBA) with `recInstance` = 0x003 to distinguish it from other string records. The password is raw UTF-16LE, max 255 characters.
+The modify password lives in a `ModifyPasswordAtom` record inside the `PP10DocBinaryTagExtension` data blob. The record has type `RT_CString` (0x0FBA) and `recInstance` = 0x003, but that header is not unique: the `LocationAtom` of a hyperlink and the `ClipboardNameAtom` of an embedded object carry exactly the same one. Only the record's position identifies it, so it has to be reached by its container path, never by scanning the stream for the header. The password is raw UTF-16LE, max 255 characters.
 
 ### Caveat: encrypted `.ppt` files
 
 A `.ppt` file with a modify password **may also be encrypted** with an open password. Older PowerPoint versions (2003, 2007, 2007 SP1) automatically encrypted modify-protected files under the default password `/01Hannes Ruescher/01` even when the user set no open password ([MS-OFFCRYPTO] SS2.4.2.3). PowerPoint 2007 SP2+ stopped this behavior.
 
-**Before scanning for the ModifyPasswordAtom**, check the `Current User` stream's `headerToken`:
-- `0xE391C05F` = not encrypted — proceed to scan
+**Before looking for the ModifyPasswordAtom**, check the `Current User` stream's `headerToken`:
+
+- `0xE391C05F` = not encrypted — proceed to the walk
 - `0xF3D1C4DF` = encrypted — decrypt first (try `/01Hannes Ruescher/01` as the open password)
 
 ```mermaid
 flowchart TD
     A["Open .ppt with olefile"] --> B["Read Current User stream\nheaderToken (u32 at offset 12)"]
     B --> C{"headerToken?"}
-    C -->|"0xE391C05F"| D["File is NOT encrypted\nScan PowerPoint Document stream\nfor ModifyPasswordAtom"]
-    C -->|"0xF3D1C4DF"| E["File IS encrypted\nTry default password:\n/01Hannes Ruescher/01\nDecrypt, then scan"]
-    D --> F["Scan for record header:\nrecType = 0x0FBA\nrecInstance = 0x003\nrecVer = 0x0"]
+    C -->|"0xE391C05F"| D["File is NOT encrypted\nFind the live DocumentContainer\nthrough the persist directory"]
+    C -->|"0xF3D1C4DF"| E["File IS encrypted\nTry default password:\n/01Hannes Ruescher/01\nDecrypt, then walk"]
+    D --> F["Follow the container path\ndown to the ___PPT10 data blob;\ntake its RT_CString child\nwith recInstance = 0x003"]
     F --> G{"Found?"}
     G -->|"Yes"| H["Read recLen bytes of UTF-16LE\nafter the 8-byte header\n= cleartext modify password"]
     G -->|"No"| I["No modify password set"]
@@ -233,15 +234,17 @@ The first 16-bit word of the record header encodes both `recVer` (low nibble) an
 
 ```
 PowerPoint Document stream
-  DocumentContainer
-    docInfoList (DocInfoListContainer)
-      DocProgTagsContainer
-        DocProgBinaryTagContainer
+  DocumentContainer (RT 0x03E8), found through UserEditAtom.docPersistIdRef and the persist directory
+    docInfoList (DocInfoListContainer, RT 0x07D0)
+      DocProgTagsContainer (RT 0x1388)
+        DocProgBinaryTagContainer (RT 0x138A)
           tagName RT_CString (recInstance=0x000): "___PPT10"
-          BinaryTagDataBlob (RT 0x138B)
+          BinaryTagDataBlob (RT 0x138B)   <- recVer is 0x0 although it holds records
             PP10DocBinaryTagExtension
               ModifyPasswordAtom (RT 0x0FBA, recInstance=0x003)
 ```
+
+The `BinaryTagDataBlob` is an atom by its header (`recVer` = 0x0), so a generic walk that descends only into `recVer` = 0xF containers stops one level above the password.
 
 ### Python: extract PowerPoint `.ppt` modify password
 
@@ -252,70 +255,84 @@ import struct
 
 import olefile
 
+RT_LIST, RT_PROG_TAGS, RT_PROG_BINARY_TAG, RT_BINARY_TAG_DATA_BLOB, RT_CSTRING = 0x07D0, 0x1388, 0x138A, 0x138B, 0x0FBA
+
+
+def _children(data: bytes, offset: int) -> list[tuple[int, int, int]]:
+    """(offset, recInstance, recType) of each record in the body of the record at ``offset``."""
+    pos = offset + 8
+    end = pos + struct.unpack_from("<I", data, offset + 4)[0]
+    found = []
+    while pos + 8 <= end:
+        ver_instance, rec_type, rec_len = struct.unpack_from("<HHI", data, pos)
+        found.append((pos, ver_instance >> 4, rec_type))
+        pos += 8 + rec_len
+    return found
+
+
+def _child(data: bytes, offset: int, rec_type: int, instance: int | None = None) -> int | None:
+    """Offset of the first child with ``rec_type`` (and ``instance``), or None."""
+    for pos, rec_instance, child_type in _children(data, offset):
+        if child_type == rec_type and instance in (None, rec_instance):
+            return pos
+    return None
+
+
+def _text(data: bytes, offset: int) -> str:
+    rec_len = struct.unpack_from("<I", data, offset + 4)[0]
+    return data[offset + 8 : offset + 8 + rec_len].decode("utf-16-le")
+
+
+def _document_container(current_user: bytes, pptdoc: bytes) -> int:
+    """Offset of the live DocumentContainer ([MS-PPT] SS2.1.2, Parts 1 and 2)."""
+    edits: list[int] = []
+    offset = struct.unpack_from("<I", current_user, 16)[0]  # offsetToCurrentEdit
+    while offset and offset not in edits:
+        edits.append(offset)
+        offset = struct.unpack_from("<I", pptdoc, offset + 16)[0]  # UserEditAtom.offsetLastEdit
+    directory: dict[int, int] = {}
+    for edit in reversed(edits):  # oldest first, so that newer edits override
+        pos = struct.unpack_from("<I", pptdoc, edit + 20)[0]  # UserEditAtom.offsetPersistDirectory
+        end = pos + 8 + struct.unpack_from("<I", pptdoc, pos + 4)[0]
+        pos += 8
+        while pos < end:  # PersistDirectoryEntry: persistId (20 bits), cPersist (12 bits), offsets
+            packed = struct.unpack_from("<I", pptdoc, pos)[0]
+            first, count = packed & 0xFFFFF, packed >> 20
+            for index in range(count):
+                directory[first + index] = struct.unpack_from("<I", pptdoc, pos + 4 + 4 * index)[0]
+            pos += 4 + 4 * count
+    return directory[struct.unpack_from("<I", pptdoc, edits[0] + 24)[0]]  # UserEditAtom.docPersistIdRef
+
 
 def read_ppt_modify_password(path: str) -> str | None:
     """Read the cleartext modify password from a PowerPoint .ppt file.
 
-    The password is stored verbatim in the ModifyPasswordAtom record
-    (recType RT_CString 0x0FBA, recInstance 0x003) inside the
-    PP10DocBinaryTagExtension container.
+    Follows the container path from the live DocumentContainer down to the
+    ModifyPasswordAtom inside the PP10DocBinaryTagExtension data blob.
 
     Per [MS-OFFCRYPTO] SS2.4.2.3 and [MS-PPT] SS2.4.7.
 
     Returns the password string, or None if no modify password is set.
     Raises RuntimeError if the file is encrypted (must decrypt first).
     """
-    ole = olefile.OleFileIO(path)
+    with olefile.OleFileIO(path) as ole:
+        current_user = ole.openstream("Current User").read()
+        pptdoc = ole.openstream("PowerPoint Document").read()
+    if struct.unpack_from("<I", current_user, 12)[0] == 0xF3D1C4DF:  # headerToken
+        raise RuntimeError("File is encrypted. Decrypt first (try the default password '/01Hannes Ruescher/01').")
 
-    # --- Check encryption status via Current User stream ---
-    cu = ole.openstream("Current User").read()
-    header_token = struct.unpack_from("<I", cu, 12)[0]
-
-    if header_token == 0xF3D1C4DF:
-        ole.close()
-        raise RuntimeError("File is encrypted. Decrypt first (try default password '/01Hannes Ruescher/01' for older PowerPoint versions).")
-
-    # --- Scan PowerPoint Document stream for ModifyPasswordAtom ---
-    pptdoc = ole.openstream("PowerPoint Document").read()
-    ole.close()
-
-    # Record header: 8 bytes
-    #   u16 LE: (recInstance << 4) | recVer
-    #   u16 LE: recType
-    #   u32 LE: recLen
-    #
-    # ModifyPasswordAtom:
-    #   recVer = 0x0, recInstance = 0x003 => first u16 = 0x0030
-    #   recType = 0x0FBA
-    #   recLen = even, <= 510
-
-    target_ver_instance = 0x0030  # (0x003 << 4) | 0x0
-    target_rec_type = 0x0FBA
-
-    pos = 0
-    end = len(pptdoc) - 8  # need at least 8 bytes for header
-    while pos <= end:
-        ver_instance, rec_type, rec_len = struct.unpack_from("<HHI", pptdoc, pos)
-
-        if ver_instance == target_ver_instance and rec_type == target_rec_type:
-            if rec_len > 0 and rec_len <= 510 and rec_len % 2 == 0:
-                data_start = pos + 8
-                data_end = data_start + rec_len
-                if data_end <= len(pptdoc):
-                    password = pptdoc[data_start:data_end].decode("utf-16-le")
-                    # Strip trailing null if present
-                    password = password.rstrip("\x00")
-                    if password:
-                        return password
-
-        # Advance past this record.  For container records (recVer=0xF),
-        # step into children; for atoms, skip data.
-        rec_ver = ver_instance & 0x0F
-        if rec_ver == 0xF:
-            pos += 8  # step into container children
-        else:
-            pos += 8 + rec_len
-
+    document = _document_container(current_user, pptdoc)
+    doc_info = _child(pptdoc, document, RT_LIST)
+    prog_tags = _child(pptdoc, doc_info, RT_PROG_TAGS) if doc_info is not None else None
+    if prog_tags is None:
+        return None
+    for tag, _, rec_type in _children(pptdoc, prog_tags):
+        name = _child(pptdoc, tag, RT_CSTRING, 0) if rec_type == RT_PROG_BINARY_TAG else None
+        blob = _child(pptdoc, tag, RT_BINARY_TAG_DATA_BLOB) if name is not None else None
+        if blob is None or _text(pptdoc, name) != "___PPT10":
+            continue
+        atom = _child(pptdoc, blob, RT_CSTRING, 3)  # ModifyPasswordAtom
+        return _text(pptdoc, atom) if atom is not None else None
     return None
 
 

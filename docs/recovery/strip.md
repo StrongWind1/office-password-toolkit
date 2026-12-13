@@ -801,22 +801,14 @@ def strip_doc_write_reservation(filepath: str) -> None:
 
 ### .doc — Digital Signatures
 
-**Location:** `_signatures` stream (CryptoAPI format) or `_xmlsignatures` storage.
+**Location:** `_signatures` stream (CryptoAPI format, [MS-OFFCRYPTO] §2.5.1), `_xmlsignatures` storage (XML-DSig format, [MS-OFFCRYPTO] §2.5.2), or both. A signed binary document can carry either form.
 
-```python
-from __future__ import annotations
+**Procedure:** Delete the `_signatures` stream and the whole `_xmlsignatures` storage from the compound file. Both hold nothing but the signatures, so the result is an ordinary unsigned document.
 
-import olefile
+Deleting a directory entry changes the layout of the compound file. `olefile` can only overwrite a stream at its existing size and cannot remove entries, so the file has to be written anew from its storage tree. `opt advanced bypass --remove-signatures` does this:
 
-
-def strip_doc_signatures(filepath: str) -> None:
-    """Remove digital signature streams from a .doc file."""
-    ole = olefile.OleFileIO(filepath, write_mode=True)
-    for stream_name in ["_signatures", "_xmlsignatures"]:
-        if ole.exists(stream_name):
-            ole.write_stream(stream_name, b"")
-            print(f"Cleared {stream_name}")
-    ole.close()
+```bash
+opt advanced bypass signed.doc -o unsigned.doc --remove-signatures
 ```
 
 ---
@@ -975,7 +967,7 @@ def strip_xls_revision_protection(filepath: str) -> None:
 
 ### .xls — Digital Signatures
 
-Same approach as .doc — clear the `_signatures` stream or `_xmlsignatures` storage.
+Same approach as .doc: delete the `_signatures` stream and the `_xmlsignatures` storage.
 
 ---
 
@@ -983,120 +975,69 @@ Same approach as .doc — clear the `_signatures` stream or `_xmlsignatures` sto
 
 **What it gates:** Requires a password to save changes. The password is stored in **cleartext UTF-16LE** in the `ModifyPasswordAtom` record.
 
-**Location:** `PowerPoint Document` stream — `ModifyPasswordAtom` (RecordHeader: recType=0x0FBA, recInstance=0x003, recVer=0x0). The password follows the 8-byte record header as raw UTF-16LE.
+**Location:** `PowerPoint Document` stream, inside the live `DocumentContainer`: `DocumentContainer` → `DocInfoListContainer` (0x07D0) → `DocProgTagsContainer` (0x1388) → `DocProgBinaryTagContainer` (0x138A) with tag name `___PPT10` → `BinaryTagDataBlob` (0x138B) → `ModifyPasswordAtom` (recType=0x0FBA, recInstance=0x003, recVer=0x0). The password follows the 8-byte record header as raw UTF-16LE.
 
-**Procedure:** Find the `ModifyPasswordAtom` and zero its data, or set `recLen` to 0.
+The record header alone does not identify the atom. The `LocationAtom` of a hyperlink and the `ClipboardNameAtom` of an embedded object are also `RT_CString` records with `recInstance` 0x003, so a scan for that header finds the wrong record in an ordinary deck. The data blob has `recVer` 0x0 although it holds child records, so a walk that only descends into `recVer` 0xF containers never reaches the real atom. See [cleartext.md](cleartext.md) for the walk.
 
-```python
-from __future__ import annotations
+A deck with a modify password is encrypted ([MS-PPT] §2.4.7), under the default password `/01Hannes Ruescher/01` when the user set no open password, so decrypt it first.
 
-import struct
+**Procedure:**
 
-import olefile
+1. Find the live `DocumentContainer` through the persist object directory (`UserEditAtom.docPersistIdRef`), then follow the path above to the atom.
+2. Delete the whole record (header and password). Blanking the bytes or setting `recLen` to 0 without removing them leaves the prompt in place or breaks the enclosing containers.
+3. Subtract the record's size from `recLen` of each of the five containers that enclose it.
+4. Every record after the `DocumentContainer` has moved. Subtract the same size from each absolute stream offset that points past it: `CurrentUserAtom.offsetToCurrentEdit`, and `offsetLastEdit` / `offsetPersistDirectory` of every `UserEditAtom` and every entry of every `PersistDirectoryAtom` in the edit chain.
+5. Write the shorter stream. Its size changed, so the compound file has to be rewritten; `olefile` cannot do that.
 
+`opt unlock` does all of it, including the decrypt:
 
-def strip_ppt_modify_password(filepath: str) -> None:
-    """Zero the ModifyPasswordAtom in a .ppt file.
-
-    The modify password is stored in cleartext UTF-16LE in the
-    PowerPoint Document stream. Per [MS-OFFCRYPTO] SS4.1.4, write
-    protection is not a security mechanism.
-    """
-    ole = olefile.OleFileIO(filepath, write_mode=True)
-    data = bytearray(ole.openstream("PowerPoint Document").read())
-
-    offset = 0
-    while offset < len(data) - 8:
-        # Parse PPT record header (8 bytes).
-        ver_inst = struct.unpack_from("<H", data, offset)[0]
-        rec_ver = ver_inst & 0x0F
-        rec_instance = (ver_inst >> 4) & 0x0FFF
-        rec_type = struct.unpack_from("<H", data, offset + 2)[0]
-        rec_len = struct.unpack_from("<I", data, offset + 4)[0]
-
-        # ModifyPasswordAtom: recType=0x0FBA, recInstance=0x003, recVer=0x0
-        if rec_type == 0x0FBA and rec_instance == 0x003 and rec_ver == 0x0:
-            # Zero out the password data.
-            for i in range(rec_len):
-                data[offset + 8 + i] = 0
-            # Set record length to 0.
-            struct.pack_into("<I", data, offset + 4, 0)
-            print(f"Zeroed ModifyPasswordAtom at offset {offset}")
-            break
-
-        # Advance: container records (recVer=0xF) contain child records,
-        # so step into them; atom records skip over their data.
-        if rec_ver == 0xF:
-            offset += 8  # Step into container.
-        else:
-            offset += 8 + rec_len  # Skip over atom data.
-
-    ole.write_stream("PowerPoint Document", bytes(data))
-    ole.close()
+```bash
+opt unlock modify-protected.ppt -o unprotected.ppt
 ```
 
 ### .ppt — Digital Signatures
 
-Same OLE stream approach as .doc and .xls.
+Same approach as .doc and .xls.
 
 ---
 
 ## Part 4: VBA Project Lock (All Formats)
 
-The VBA project password (DPB= line in the PROJECT stream) prevents viewing macros in the VBA editor. The macro source code is stored compressed but **unencrypted** in module streams ([MS-OVBA] SS2.3.4.3) — the project password only gates the editor UI.
+The VBA project lock prevents viewing macros in the VBA editor. The macro source code is stored compressed but **unencrypted** in module streams ([MS-OVBA] SS2.3.4.3) — the lock only gates the editor UI.
 
-**Location:**
-- `.doc` / `.xls` / `.ppt`: OLE storage `Macros/VBA/PROJECT` or `_VBA_PROJECT_CUR/VBA/PROJECT`
-- `.docm` / `.xlsm` / `.pptm`: Embedded OLE binary `word/vbaProject.bin` (or `xl/` / `ppt/`) inside the ZIP, then `VBA/PROJECT` stream within that OLE file
+**Location:** the `PROJECT` stream at the top of the project storage ([MS-OVBA] §2.2.1), next to the `VBA` storage, not inside it. Where the project storage lives depends on the host:
 
-**Procedure:** Replace the `DPB=` line with `DPB=""` and `CMG=` with `CMG=""` in the PROJECT stream. The next time the VBA editor opens the file, it will see no password protection.
+- `.doc`: the `Macros` storage of the compound file, so the stream is `Macros/PROJECT`
+- `.xls`: the `_VBA_PROJECT_CUR` storage, so the stream is `_VBA_PROJECT_CUR/PROJECT`
+- `.ppt`: not a storage of the compound file. The project storage is a `VbaProjectStg` record (recType 0x1011, usually zlib-compressed) inside the `PowerPoint Document` stream, found through `VBAInfoAtom.persistIdRef` and the persist object directory ([MS-PPT] §2.4.11, §2.10.40)
+- `.docm` / `.xlsm` / `.pptm`: the `word/vbaProject.bin` (or `xl/`, `ppt/`) part of the ZIP, itself a compound file with `PROJECT` at its root
+
+**Is the project locked?** Every project has the `CMG=`, `DPB=` and `GC=` lines; their presence means nothing. Each value is a Data Encryption structure ([MS-OVBA] §2.4.3) that has to be decoded:
+
+| Line | Unprotected value | Locked when |
+|---|---|---|
+| `CMG` (ProjectProtectionState) | `00 00 00 00` | any of bits 0-2 is set (`fUserProtected`, `fHostProtected`, `fVBEProtected`) |
+| `DPB` (ProjectPassword) | the single byte `00` | it holds a 29-byte password hash structure, or a NUL-terminated plain-text password (Office 97) |
+| `GC` (ProjectVisibilityState) | `FF` | it is `00` (project not visible) |
+
+Only the three lines of the leading properties block count. A `DPB=` line below `[Workspace]` is the window record of a module that happens to be called `DPB`.
+
+**Procedure:** Replace the three values with the unprotected ones, each encoded as a Data Encryption structure with the ProjKey of the stream (the byte sum of the `ID=` CLSID text). This is the state the VBA editor itself writes. Empty values (`DPB=""`) and renamed keys are not valid project properties.
 
 ```python
 from __future__ import annotations
 
-import olefile
+from office_password_toolkit.crypto import vba
 
 
-def strip_vba_project_lock(ole_path: str, project_stream: str = "VBA/PROJECT") -> None:
-    """Remove VBA project password lock from an OLE container.
-
-    For OOXML files, first extract vbaProject.bin from the ZIP, then
-    call this function on the extracted .bin file, then re-pack.
-
-    Per [MS-OVBA] SS4.2, the VBA data encryption 'is to obfuscate
-    sensitive information, not to secure it.'
-    """
-    ole = olefile.OleFileIO(ole_path, write_mode=True)
-
-    if not ole.exists(project_stream):
-        print(f"No {project_stream} stream found.")
-        ole.close()
-        return
-
-    project_data = ole.openstream(project_stream).read().decode("latin-1")
-    lines = project_data.split("\r\n")
-    new_lines = []
-    stripped = False
-
-    for line in lines:
-        if line.startswith("DPB="):
-            new_lines.append('DPB=""')
-            stripped = True
-        elif line.startswith("CMG="):
-            new_lines.append('CMG=""')
-        elif line.startswith("GC="):
-            new_lines.append('GC=""')
-        else:
-            new_lines.append(line)
-
-    if stripped:
-        ole.write_stream(project_stream, "\r\n".join(new_lines).encode("latin-1"))
-        print(f"Stripped VBA project lock from {ole_path}")
-    else:
-        print("No DPB= line found -- no VBA project password.")
-
-    ole.close()
+def clear_project_lock(project_stream: bytes) -> bytes:
+    """Return the PROJECT stream with the lock cleared (unchanged if it was not locked)."""
+    protection = vba.read_project_protection(project_stream)
+    print(protection.describe())  # e.g. "fVBEProtected, SHA-1 password hash, project hidden"
+    return vba.clear_project_protection(project_stream) or project_stream
 ```
+
+The cleared stream is shorter than the locked one (a password hash is 28 bytes longer than the no-password byte), so the compound file has to be rewritten, and in a `.ppt` the storage has to be deflated again and the record replaced in the stream. `opt advanced bypass` does this for every host.
 
 ---
 
