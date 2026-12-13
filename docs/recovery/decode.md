@@ -1476,7 +1476,7 @@ def decode_pst_block(
 
 > **UNCONFIRMED** — no `[MS-ACCESS]` or `[MS-JET]` spec exists. All details below are from community reverse-engineering (mdbtools, Jackcess).
 
-**What:** Access 97 databases store the database-open password at header offset 0x42, XOR-masked with a hardcoded fixed key. The database body pages are stored in cleartext — the password gates only the engine's open check. Read the header, apply the fixed XOR mask, and the password falls out.
+**What:** Access 97 databases store the database-open password in the header page at offset 0x42. The header region from 0x18 is masked with RC4 under a fixed key; once that mask is removed the field holds the password in clear, as text in the database code page. The password does not encrypt the body — it gates only the engine's open check. Body pages are stored in cleartext unless the database was also *encoded* (every page RC4-encrypted with the key at header offset 0x3E XOR the page number, no password), which `opt advanced bypass` undoes.
 
 ### Decode Pipeline
 
@@ -1545,7 +1545,7 @@ def decode_jet3_password(header: bytes) -> str:
 
 > **UNCONFIRMED** — same out-of-corpus caveat as Jet 3.
 
-**What:** Access 2000-2003 databases store the password at header offset 0x42, XOR-masked with a 4-byte key derived from the creation-date double at header offset 0x72. The mask is derived entirely from the same header page — no external secret. Body pages remain cleartext.
+**What:** Access 2000-2003 databases store the password at header offset 0x42, under the same fixed-key RC4 header mask as Jet 3 and then XOR-masked with a 4-byte key derived from the creation-date double at header offset 0x72. The mask is derived entirely from the same header page — no external secret. The password does not encrypt the body; an *encoded* database additionally RC4-encrypts its pages with a key stored in the header, which `opt advanced bypass` undoes. Microsoft Money 2000/2001 files store their password the same way.
 
 ### Decode Pipeline
 

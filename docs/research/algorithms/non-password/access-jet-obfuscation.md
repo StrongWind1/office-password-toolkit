@@ -5,8 +5,8 @@
 ## Overview
 
 - Non-password gate: the database-open password for every Access variant is **out-of-corpus** — no `[MS-ACCESS]`, `[MS-JET]`, or `[MS-ACE]` Open Specification exists; all database-open password content below is **UNCONFIRMED** community RE
-- Jet 3/4 (`.mdb`): password stored as a reversible XOR mask in the header page — body pages are cleartext, no real encryption; instant decode given only the file header
-- ACE 2010+ (`.accdb`): reportedly uses ECMA-376 agile-style SHA-512 + AES-256-CBC per 4096-byte page with per-page block keys — real encryption if confirmed
+- Jet 3/4 (`.mdb`): the password is stored in the header page under an RC4 mask with a fixed key (plus a creation-date XOR mask on Jet 4) and does not encrypt the body; instant decode given only the file header. Separately, an *encoded* database RC4-encrypts every page after the header with a key stored in that header — still no password, still decodable from the file alone
+- ACE (`.accdb`): real encryption. Access 2007 writes RC4 CryptoAPI; Access 2010 and later write ECMA-376 agile encryption per 4096-byte page with per-page block keys — SHA-1 + AES-128 from Access 2010, SHA-512 + AES-256 from Access 2013 on. The scheme is named by the structure at page-0 offset 0x299, not by the file-format byte
 - The one spec-derived component is the VBA project lock inside Access databases, which conforms to `[MS-OVBA]`; see [VBA Project Password](../password/vba-project-password.md)
 - Used by: [Access](../../formats/access.md)
 - Structural analogue (ACE 2010+): [ECMA-376 Agile Encryption](../password/ecma376-agile.md) ([MS-OFFCRYPTO] SS2.3.4.10–2.3.4.15)
@@ -41,7 +41,7 @@ flowchart LR
 
 ## Verification Flow
 
-Jet 3/4 passwords are instant decode — no verification loop is needed. Read the header, apply the XOR mask, and the cleartext password falls out.
+Jet 3/4 passwords are instant decode — no verification loop is needed. Read the header, remove the RC4 mask over the region at 0x18 (and, on Jet 4, the creation-date XOR mask), and the cleartext password falls out.
 
 ### ACE 2010+: Agile-Style KDF (UNCONFIRMED)
 
@@ -171,7 +171,7 @@ def verify_ace2010_password(
 - Neither engine's file format is covered by a published `[MS-*]` Open Specification
 - Grep of the complete converted `[MS-*]` corpus confirms this: `[MS-OFFCRYPTO]` contains zero references to Jet, ACE, `.mdb`, `.accdb`, or "database password"; only incidental glossary mentions of "access database" appear in `[MS-XLS]` and `[MS-DOC]`
 - Access databases are **not** OLE/CFB Compound Files and are **not** OPC/ZIP packages — they are flat paged files with a header page (page 0) that carries the database metadata, including the obfuscated password field
-- The database-open password is an access-control gate enforced by the engine at open time; in the Jet 3 and Jet 4 variants, the database body pages are stored in cleartext regardless of whether a password is set
+- The database-open password is an access-control gate enforced by the engine at open time; in the Jet 3 and Jet 4 variants it does not encrypt the body. Body pages are stored in cleartext unless the database was *encoded*, in which case every page after the header is RC4-encrypted with the 4-byte key at header offset 0x3E XOR the page number (no password involved)
 - The one exception is the **VBA project** embedded within an Access database — because Access is a VBA host application, the embedded VBA project storage conforms to `[MS-OVBA]` and its protection gates (project password, protection state, visibility state) are fully specified by that document; see [VBA Project Password](../password/vba-project-password.md) for the complete algorithm
 - The VBA project lock is orthogonal to the database-open password; it gates only the VBA editor UI's access to macro source code
 - Related container documentation: [Access format](../../formats/access.md)
@@ -187,10 +187,10 @@ def verify_ace2010_password(
 
 | Profile | Engine / era | Container | Obfuscation scheme | Body encryption | Spec status |
 |---|---|---|---|---|---|
-| Jet 3 | Access 97 | `.mdb` | UNCONFIRMED: fixed-key XOR of stored password field in header page 0 | None — body pages are cleartext | OUT-OF-CORPUS |
-| Jet 4 | Access 2000 / 2002 / 2003 | `.mdb` | UNCONFIRMED: date-key XOR (mask derived from creation-date double at header offset 0x72) of stored password field | None — body pages are cleartext | OUT-OF-CORPUS |
-| ACE 2007 | Access 2007 | `.accdb` | UNCONFIRMED: RC4 keyed by a hash of the password; body is encrypted | UNCONFIRMED: RC4 (key width unconfirmed — 40 or 128 bit) | OUT-OF-CORPUS |
-| ACE 2010+ | Access 2010 / 2013 / 2016 / 2019 / 2021 / LTSC 2024 | `.accdb` | UNCONFIRMED: structurally resembles ECMA-376 agile encryption with SHA-512 + AES-256-CBC, spinCount 100000, per-4096-byte-page CBC | UNCONFIRMED: AES-256-CBC per page, blockKey = encodingKey XOR pageNumber (LE32) | OUT-OF-CORPUS; structural analogue: [MS-OFFCRYPTO] sections 2.3.4.10–2.3.4.15 |
+| Jet 3 | Access 97 | `.mdb` | Fixed-key RC4 mask over the header region at 0x18; the password field at 0x42 is stored in clear under it, in the database code page | None from the password. Optional keyless page encoding (RC4, key at 0x3E XOR page number) | OUT-OF-CORPUS |
+| Jet 4 | Access 2000 / 2002 / 2003 | `.mdb` | Fixed-key RC4 mask over the header region at 0x18, then a date-key XOR (mask derived from the creation-date double at header offset 0x72) of the password field | None from the password. Optional keyless page encoding (RC4, key at 0x3E XOR page number) | OUT-OF-CORPUS |
+| ACE 2007 | Access 2007 | `.accdb` | [MS-OFFCRYPTO] RC4 CryptoAPI structure (version x.2) at page-0 offset 0x299 | RC4 per page, 40-bit key by default | OUT-OF-CORPUS; structural analogue: [MS-OFFCRYPTO] section 2.3.5 |
+| ACE agile | Access 2010 / 2013 / 2016 / 2019 / 2021 / LTSC 2024 | `.accdb` | ECMA-376 agile descriptor (version 4.4) at page-0 offset 0x299: SHA-1 + AES-128 from Access 2010, SHA-512 + AES-256 from Access 2013 on; spinCount 100000 | AES-CBC per 4096-byte page, blockKey = encodingKey XOR pageNumber (LE32) | OUT-OF-CORPUS; structural analogue: [MS-OFFCRYPTO] sections 2.3.4.10–2.3.4.15 |
 | VBA project lock (all versions) | Access 97 through LTSC 2024 | VBA project storage within `.mdb` or `.accdb` | [MS-OVBA] Data Encryption (reversible XOR, section 2.4.3) wrapping SHA-1 password hash (section 2.4.4.4) | None — VBA module streams are compressed but not encrypted | **Spec-derived**: [MS-OVBA] sections 2.3.1.15, 2.3.1.16, 2.3.1.17, 2.4.3, 2.4.4 |
 
 ## 4. Byte layout / on-disk structure (UNCONFIRMED — community RE)

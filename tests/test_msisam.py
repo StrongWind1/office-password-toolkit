@@ -14,9 +14,11 @@ import pytest
 
 from office_password_toolkit.crypto.msisam import (
     MsisamParams,
+    decode_file,
     decrypt_file,
     decrypt_page,
     extract_params,
+    is_header_keyed,
     is_msisam_encrypted,
     msisam_hash_line,
     verify_password,
@@ -36,9 +38,13 @@ class TestMsisamDetection:
         data = _MONEY_2008.read_bytes()
         assert is_msisam_encrypted(data)
 
-    def test_money_2001_is_not_msisam(self) -> None:
+    def test_money_2001_is_header_keyed_not_password_keyed(self) -> None:
+        # No password-derived key, but pages 1-14 are still RC4-encoded, with a key made from the header.
         data = _MONEY_2001.read_bytes()
         assert not is_msisam_encrypted(data)
+        assert is_header_keyed(data)
+        assert data[2 * 0x1000] != 0x02
+        assert decode_file(data)[2 * 0x1000] == 0x02  # the catalog's table-definition page
 
     def test_short_data(self) -> None:
         assert not is_msisam_encrypted(b"\x00" * 100)

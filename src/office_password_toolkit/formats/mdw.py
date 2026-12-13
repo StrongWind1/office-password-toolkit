@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, ClassVar
 from typing_extensions import override
 
 from office_password_toolkit.crypto.uls import MdwFile, is_mdw, parse_mdw
+from office_password_toolkit.errors import UnreadableFileError
 from office_password_toolkit.formats.base import FormatHandler
 from office_password_toolkit.models import ContainerKind, ExtractedHash, Gate, GateType, RecoveryClass
 
@@ -44,7 +45,11 @@ class MdwHandler(FormatHandler):
 
     @override
     def gates(self, path: Path) -> list[Gate]:
-        """Enumerate all password-protected accounts in the workgroup file."""
+        """Enumerate all password-protected accounts in the workgroup file.
+
+        Raises :class:`UnreadableFileError` when the file cannot be read or its
+        account table cannot be found, so that neither reads as "no accounts".
+        """
         result = _parse_file(path)
         if result is None:
             return []
@@ -69,12 +74,16 @@ class MdwHandler(FormatHandler):
 
 
 def _parse_file(path: Path) -> MdwFile | None:
-    """Read and parse a .mdw file, returning the decoded structure."""
+    """Read and parse a .mdw file; ``None`` only when it is not a workgroup file at all."""
     try:
         data = path.read_bytes()
-    except OSError:
-        logger.debug("Cannot read MDW file: %s", path)
-        return None
+    except OSError as exc:
+        msg = f"cannot read {path.name}: {exc}"
+        raise UnreadableFileError(msg) from exc
     if not is_mdw(data):
         return None
-    return parse_mdw(data)
+    result = parse_mdw(data)
+    if result is None:
+        msg = "workgroup file could not be parsed: unsupported Jet version, truncated header, or no MSysAccounts table"
+        raise UnreadableFileError(msg)
+    return result

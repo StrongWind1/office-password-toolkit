@@ -435,19 +435,34 @@ class TestSyntheticWorkgroup:
 
 
 class TestJet3Vba:
-    """Verify DPB scanning works on Jet 3 format databases."""
+    """A Jet 3 database has no VBA PROJECT stream; ``DPB=`` bytes lying in a page are not a project lock."""
 
-    def test_dpb_scan_on_jet3_mdb(self, tmp_path: Path) -> None:
-        from office_password_toolkit.formats.access import _scan_vba_dpb
+    def test_stray_dpb_bytes_in_a_jet3_page_are_not_a_vba_gate(self, tmp_path: Path) -> None:
+        from office_password_toolkit.crypto.uls import _JET3, _JetFile, _uint
+        from office_password_toolkit.formats.access import AccessHandler
+        from office_password_toolkit.models import GateType
 
-        mdb = bytearray(0x1000)
-        mdb[0x04 : 0x04 + 15] = b"Standard Jet DB"
-        mdb[0x14] = 0x00
+        source = _CORPUS / "lab" / "o2003__db2.mdb"  # Access 97 format: modules live in MSysModules2
+        data = bytearray(source.read_bytes())
+        jet = _JetFile(bytes(data), _JET3)
         dpb_line = b'\r\nDPB="D0D224C725C725C7"\r\n'
-        mdb[0x200 : 0x200 + len(dpb_line)] = dpb_line
-        p = tmp_path / "jet3_vba.mdb"
-        p.write_bytes(bytes(mdb))
-        assert _scan_vba_dpb(p) == "D0D224C725C725C7"
+        # Write the line into the unused gap of a data page: after its row-offset table, below its lowest row.
+        for number in range(1, jet.page_count):
+            page = jet.page(number)
+            rows = _uint(page, _JET3.data_row_count, 2)
+            gap = _JET3.data_row_count + 2 + 2 * rows
+            if page[0] == 0x01 and rows and _uint(page, 2, 2) >= len(dpb_line):
+                start = number * _JET3.page_size + gap
+                data[start : start + len(dpb_line)] = dpb_line
+                break
+        else:
+            pytest.fail("no data page with room for the stray line")
+        path = tmp_path / "jet3_stray_dpb.mdb"
+        path.write_bytes(bytes(data))
+        assert dpb_line in path.read_bytes()
+        assert GateType.VBA_PROJECT not in [gate.gate for gate in AccessHandler().gates(source)]
+        assert GateType.VBA_PROJECT not in [gate.gate for gate in AccessHandler().gates(path)]
+        assert AccessHandler().extract(path) == []
 
 
 class TestMdwCorpus:
