@@ -46,6 +46,16 @@ _SWEEP_STEP = 97  # every 97th sweep file: 40 files spread over every hash, ciph
 _MODIFY_ONLY = {"encrypted/m-ppt-modify-2003.ppt", "encrypted/p-ppt-modify-2003.ppt", "encrypted/ppt-modify-2003.ppt"}
 
 
+def _listed(directory: str) -> list[str]:
+    """Return the files of one corpus directory that ``passwords.json`` has an entry for, in name order.
+
+    The names come from the directory, not from the password list, so that a file
+    path is never derived from the mapping that holds the passwords.
+    """
+    names = sorted(f"{directory}/{path.name}" for path in (CORPUS / directory).iterdir() if path.is_file())
+    return [rel for rel in names if rel in PASSWORDS]
+
+
 def _is_document(rel: str) -> bool:
     """Whether an entry is a compound-file document or an Access database (the scope of this module)."""
     return detect(CORPUS / rel).container in (ContainerKind.OLE_CFB, ContainerKind.ACCESS)
@@ -53,7 +63,7 @@ def _is_document(rel: str) -> bool:
 
 def _open_entries() -> list[str]:
     """Entries under ``encrypted/`` and ``lab/`` in scope: all of them outside the sweep, a fixed sample inside it."""
-    listed = sorted(rel for rel in PASSWORDS if rel.startswith(("encrypted/", "lab/")) and rel not in _MODIFY_ONLY)
+    listed = [rel for rel in _listed("encrypted") + _listed("lab") if rel not in _MODIFY_ONLY]
     sweep = [rel for rel in listed if _SWEEP.search(rel)]
     others = [rel for rel in listed if not _SWEEP.search(rel) and _is_document(rel)]
     return others + sweep[::_SWEEP_STEP]
@@ -83,7 +93,7 @@ def test_every_entry_names_a_file_in_the_corpus() -> None:
 
 
 def test_sweep_sample_is_large_enough() -> None:
-    sweep = [rel for rel in PASSWORDS if _SWEEP.search(rel)]
+    sweep = [rel for rel in _listed("encrypted") if _SWEEP.search(rel)]
     assert len(sweep) == 3840
     assert len(sweep[::_SWEEP_STEP]) == 40
 
@@ -142,7 +152,7 @@ def _protection_entries() -> list[str]:
     Packages that hold only Excel's 16-bit verifier are left out: thousands of
     passwords satisfy one, so a match there would prove nothing about the entry.
     """
-    packages = sorted(rel for rel in PASSWORDS if rel.startswith("protected/") and detect(CORPUS / rel).container is ContainerKind.OOXML_ZIP)
+    packages = [rel for rel in _listed("protected") if detect(CORPUS / rel).container is ContainerKind.OOXML_ZIP]
     return [rel for rel in packages if _salted_verifiers(CORPUS / rel)][::_PROTECT_STEP]
 
 
