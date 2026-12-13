@@ -76,8 +76,8 @@ Removed from XP: Gemplus, Infineon, Exchange, Schlumberger. The `Enhanced RSA an
 | Restrict editing | `.doc` `DopBase.lKeyProtDoc` (Table stream) | `COLLIDE` / `STRIP` | 32-bit Method 2 | |
 | Modify password | `.doc` `SttbfAssoc` index 0x11 (Table stream) | `READ` | cleartext UTF-16LE | Password stored verbatim |
 | Modify password | `.ppt` `ModifyPasswordAtom` (0x0FBA, instance 3) | `READ` | cleartext UTF-16LE | Password stored verbatim |
-| VBA project lock | `PROJECT` stream `DPB` value | `STRIP` / `CRACK` | SHA-1 or cleartext | hashcat 110 for hash case |
-| Digital signature | `_signatures` stream | `NONE` | public-key | Not password-recoverable |
+| VBA project lock | `PROJECT` stream `CMG` / `DPB` / `GC` values (in a `.ppt`: inside the `VbaProjectStg` record) | `STRIP` / `CRACK` | SHA-1 or cleartext | hashcat 110 for hash case |
+| Digital signature | `_signatures` stream and/or `_xmlsignatures` storage | `NONE` | public-key | Not password-recoverable |
 
 ## Recovery summary
 
