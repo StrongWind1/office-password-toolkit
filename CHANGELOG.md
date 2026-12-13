@@ -6,54 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
 ### Added
 
-**3-command CLI restructure:**
-
-- `opt info` — read-only triage with hash extraction: hash lines to stdout, `status:scheme` summary to stderr (`encrypted:agile-sha512`, `removable:sheets(3)`, `trivial:xor-obfuscation`, etc.)
-- `opt unlock` — try everything: info -> decode -> decrypt -> collide -> bypass -> info, zero-config recovery pipeline
-- `opt advanced` — 8 expert subcommands for individual operations (`extract`, `decode`, `collide`, `bypass`, `decrypt`, and others)
-
-**Product detection:**
-
-- Detects Word, Excel, PowerPoint, OneNote, Outlook, Access, Visio, Project, and Publisher from internal OLE/OOXML streams
-- Extension fallback for encrypted OOXML files where stream inspection fails
-- `detect_product()` exported in the public API
-
-**Multi-file and directory input:**
-
-- `opt info *.xlsx folder/ file1.docx` — glob, directory walk, and multi-path in a single invocation
-
-**Output modes:**
-
-- `--debug` — detailed container/gate/scheme analysis on stderr
-- `--json` — structured output for programmatic consumption
-- Clean ASCII output when piped (Rich auto-detects TTY, no ANSI escape sequences in non-interactive use)
-
-**ODF 1.3 decryption:**
-
-- Argon2id + AES-256-GCM decryption support via `argon2-cffi`
-
-**Crypto abstraction layer:**
-
-- `crypto/ciphers.py` — centralised cipher module; all `cryptography` library imports confined to this single file. Provides RC4 (pure-Python, RFC 6229-verified), AES-CBC/ECB/GCM, Blowfish-CFB, 3DES-CBC/ECB, RC2-CBC, DESX-CBC (per draft-ietf-ipsec-ciph-desx-00), and string-based agile dispatchers.
-- `crypto/hashes.py` — centralised hash/KDF module; all `argon2-cffi` imports confined here. Pure-Python MD4 (RFC 1320) and MD2 (RFC 1319), unified `digest()`/`new()` dispatch over hashlib + legacy hashes, PBKDF2-HMAC-SHA1, Argon2id, and `compare_digest`.
-- Protocol modules (`ecma376`, `odf`, `rc4legacy`, `protection`, etc.) import from `ciphers`/`hashes` instead of reaching into third-party libraries directly.
-
-**Public API exports:**
-
-- `FormatHandler`, `HandlerNotImplementedError`, and `detect_product` now exported from the top-level package
+- `UnreadableFileError` and `WrongPasswordError` are exported from the package. A file that cannot be parsed raises the first; a password that was tested and found wrong raises the second, which is a `ValueError`.
+- `opt advanced detail` lists password verifiers left on protection that is switched off.
+- `$odf-protect$` hash lines for OpenDocument protection verifiers.
 
 ### Changed
 
+- Self-describing hash lines use one namespace: `$office$*<hash>*...` is now `$office-open$`, `$protect$` is `$office-protect$`, `$vba$` is `$office-vba$` and `$msisam$` is `$office-msisam$`. Lines in hashcat's own formats (`$office$*2007` / `*2010` / `*2013`, `$oldoffice$`, `$odf$`, `$office$2016$`) are unchanged.
+- The KDF token in `$office-protect$` lines is `crypt` where it was `word2007`.
 - Supports Python 3.15: `requires-python` is `>=3.11,<3.16` and CI tests 3.11 through 3.15.
-- CLI restructured from 7 top-level commands to 3: `info` absorbs `extract` (hash lines go to stdout automatically), `advanced` absorbs `decode`, `collide`, `bypass`, `decrypt`
-- Dropped `pycryptodome` dependency — sole usage (2-key 3DES-ECB in ULS password decode) replaced by `cryptography`'s TripleDES, which accepts 16-byte keys directly with identical output
-- Four independent RC4 implementations (`rc4legacy`, `msisam`, `uls`, `formats/access`) consolidated into one canonical pure-Python implementation in `ciphers.py`
-- All `hashlib` calls in production code routed through `hashes.digest()` or `hashes.new()` — `hashlib` now imported only in `hashes.py` and the algorithm-availability probe in `ecma376.py`
-- AES-ECB implementation switched from CBC(IV=0)+XOR workaround to direct ECB mode (the workaround avoided a ruff S305 warning that is now suppressed in the centralised cipher module)
-- Per-file ruff ignores in `pyproject.toml` audited and reduced from 8 entries to 6 — stale suppressions for `ecma376.py` removed after cipher code moved to `ciphers.py`
-- `pytest` treats `DeprecationWarning` as error
+
+### Deprecated
+
+- The `jet3` argument of `decode_workgroup_identity()` is ignored and emits a `DeprecationWarning`; the Admins SID is decoded the same way for every Jet version.
 
 ### Fixed
 
@@ -121,6 +90,59 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A correct password was reported as wrong whenever decryption failed for any other reason, because one `ValueError` carried both meanings. A wrong password is now `WrongPasswordError` (a `ValueError` subclass); only that moves on to the next candidate, and every other failure is reported as a decryption failure. `opt advanced verify -p` uses a handler's own password check when it has one, so a OneNote password is no longer reported as invalid.
 - Workgroup (`.mdw`) account enumeration read a single data page at a fixed file offset, so only the first ~40 accounts of a larger workgroup were returned (#2). `parse_mdw` now locates the `MSysAccounts` table through its table definition and reads every data page it owns, on both Jet 3 and Jet 4, and warns if the decoded count differs from the row count the table declares. Group membership now comes from the `FGroup` column: the `Admins` group is reported as a group, and `Engine` / `Creator` as users.
 - `decode_workgroup_identity()` skipped two bytes of the Admins group SID unless it was called with `jet3=True`, so with its default arguments it returned garbage for every engine-written SID. The encrypted identity starts one byte into the SID; the function now always uses that offset and `parse_mdw` calls it instead of slicing the SID itself. The `jet3` argument is deprecated and ignored.
+
+## [0.2.0] - 2026-09-14
+
+### Added
+
+**3-command CLI restructure:**
+
+- `opt info` — read-only triage with hash extraction: hash lines to stdout, `status:scheme` summary to stderr (`encrypted:agile-sha512`, `removable:sheets(3)`, `trivial:xor-obfuscation`, etc.)
+- `opt unlock` — try everything: info -> decode -> decrypt -> collide -> bypass -> info, zero-config recovery pipeline
+- `opt advanced` — 8 expert subcommands for individual operations (`extract`, `decode`, `collide`, `bypass`, `decrypt`, and others)
+
+**Product detection:**
+
+- Detects Word, Excel, PowerPoint, OneNote, Outlook, Access, Visio, Project, and Publisher from internal OLE/OOXML streams
+- Extension fallback for encrypted OOXML files where stream inspection fails
+- `detect_product()` exported in the public API
+
+**Multi-file and directory input:**
+
+- `opt info *.xlsx folder/ file1.docx` — glob, directory walk, and multi-path in a single invocation
+
+**Output modes:**
+
+- `--debug` — detailed container/gate/scheme analysis on stderr
+- `--json` — structured output for programmatic consumption
+- Clean ASCII output when piped (Rich auto-detects TTY, no ANSI escape sequences in non-interactive use)
+
+**ODF 1.3 decryption:**
+
+- Argon2id + AES-256-GCM decryption support via `argon2-cffi`
+
+**Crypto abstraction layer:**
+
+- `crypto/ciphers.py` — centralised cipher module; all `cryptography` library imports confined to this single file. Provides RC4 (pure-Python, RFC 6229-verified), AES-CBC/ECB/GCM, Blowfish-CFB, 3DES-CBC/ECB, RC2-CBC, DESX-CBC (per draft-ietf-ipsec-ciph-desx-00), and string-based agile dispatchers.
+- `crypto/hashes.py` — centralised hash/KDF module; all `argon2-cffi` imports confined here. Pure-Python MD4 (RFC 1320) and MD2 (RFC 1319), unified `digest()`/`new()` dispatch over hashlib + legacy hashes, PBKDF2-HMAC-SHA1, Argon2id, and `compare_digest`.
+- Protocol modules (`ecma376`, `odf`, `rc4legacy`, `protection`, etc.) import from `ciphers`/`hashes` instead of reaching into third-party libraries directly.
+
+**Public API exports:**
+
+- `FormatHandler`, `HandlerNotImplementedError`, and `detect_product` now exported from the top-level package
+
+### Changed
+
+- CLI restructured from 7 top-level commands to 3: `info` absorbs `extract` (hash lines go to stdout automatically), `advanced` absorbs `decode`, `collide`, `bypass`, `decrypt`
+- Dropped `pycryptodome` dependency — sole usage (2-key 3DES-ECB in ULS password decode) replaced by `cryptography`'s TripleDES, which accepts 16-byte keys directly with identical output
+- Four independent RC4 implementations (`rc4legacy`, `msisam`, `uls`, `formats/access`) consolidated into one canonical pure-Python implementation in `ciphers.py`
+- All `hashlib` calls in production code routed through `hashes.digest()` or `hashes.new()` — `hashlib` now imported only in `hashes.py` and the algorithm-availability probe in `ecma376.py`
+- AES-ECB implementation switched from CBC(IV=0)+XOR workaround to direct ECB mode (the workaround avoided a ruff S305 warning that is now suppressed in the centralised cipher module)
+- Per-file ruff ignores in `pyproject.toml` audited and reduced from 8 entries to 6 — stale suppressions for `ecma376.py` removed after cipher code moved to `ciphers.py`
+- `pytest` treats `DeprecationWarning` as error
+
+### Fixed
+
 - `_SCHEME_TO_TAG` missing `HashScheme.MSISAM` entry — MSISAM files rendered as `encrypted:open` instead of `encrypted:msisam` in CLI output
 - Operator precedence in `unified_odf_line` — `or` / ternary grouped correctly by accident but was fragile; explicit parentheses added
 - `_resolve_hash` return type narrowed to `_LegacyHashWrapper` but `hashes.new()` returns `hashlib._Hash` for standard algorithms — widened to correct union type
@@ -190,4 +212,6 @@ Initial release. `opt` triages a file, extracts crackable hashes, bypasses free 
 - Access (`.mdb`/`.accdb`), Microsoft Project (`.mpp`), and Office 95 and earlier are outside the spec corpus — handling is community reverse-engineering and marked UNCONFIRMED; the ACE `.accdb` agile-reuse mapping to mode `9600` is unverified
 - Digital signatures and IRM/RMS (including Outlook EDP/WIP variant) carry no in-file password secret and are not password-recoverable; reported as such with exit `5`
 
+[0.3.0]: https://github.com/StrongWind1/office-password-toolkit/releases/tag/v0.3.0
+[0.2.0]: https://github.com/StrongWind1/office-password-toolkit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/StrongWind1/office-password-toolkit/releases/tag/v0.1.0
