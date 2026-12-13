@@ -37,19 +37,19 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  A["Admins group SID\n(12 × 8-byte blocks)"] --> B["3DES-ECB decrypt\nkey: rkatpvjgjshcsabn"]
+  A["Admins group SID\n(marker byte +\n12 × 8-byte blocks)"] --> B["3DES-ECB decrypt\nkey: rkatpvjgjshcsabn"]
   B --> C["Split into 3 fields:\nWID (0x15 B)\nOwner (0x28 B)\nOrg (0x28 B)"]
   C --> D["Null-terminated\nASCII strings"]
 ```
 
 - **Cipher:** Two-key Triple DES (EDE2) in ECB mode
 - **Key:** `rkatpvjgjshcsabn` (16 bytes / 128 bits) — hardcoded in `msjet40.dll`
-- **Payload:** 96 bytes (12 blocks) embedded in the Admins group SID blob
-- **Layout:** Three null-terminated ASCII strings packed sequentially:
-  - Workgroup ID (WID): bytes 0x00-0x14 (21 bytes max)
-  - Owner Name: bytes 0x15-0x3C (40 bytes max)
-  - Organisation: bytes 0x3D-0x64 (40 bytes max)
-- **SID skip:** Jet 4 skips the first 2 bytes (UTF-16LE char size); Jet 3 skips 1 byte
+- **Admins SID:** 102 bytes — a `0x01` marker byte, 12 complete cipher blocks (96 bytes), and the first 5 bytes of a 13th block. The built-in `Users` group and `admin` user have 2-byte SIDs (`02 01`, `03 01`); accounts created with a PID have SIDs that start with `0xFE`
+- **Payload offset:** the encrypted identity starts one byte into the SID, directly after the marker. Confirmed on engine-written Jet 4 workgroups, where re-encrypting the decoded identity reproduces the stored SID byte for byte; the toolkit applies the same offset to Jet 3
+- **Layout:** a 101-byte buffer padded with spaces, holding three ASCII fields at fixed offsets, each terminated by a NUL. An empty field is stored as a single space, so a default workgroup decodes to three one-space strings:
+  - Workgroup ID (WID): bytes 0x00-0x14 (21 bytes)
+  - Owner Name: bytes 0x15-0x3C (40 bytes)
+  - Organisation: bytes 0x3D-0x64 (40 bytes). Bytes 0x60-0x64 fall in the cut 13th block and cannot be decrypted, so only the first 35 bytes of the organisation are recoverable
 
 ### 3. Personal ID / PID (Custom Obfuscation)
 
