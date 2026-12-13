@@ -214,8 +214,6 @@ _MODE_RC4_CRYPTOAPI: Final = 9800  # RC4 CryptoAPI SHA-1 -> $oldoffice$3/4
 _KEY_BITS_128: Final = 128
 _KEY_BITS_256: Final = 256
 _RC4_DEFAULT_KEY_BITS: Final = 40  # KeySize == 0 means 40-bit ([MS-OFFCRYPTO] Section 2.3.5.1)
-_RC4_DIGIT_40: Final = 3  # $oldoffice$3 -- 40-bit RC4 key
-_RC4_DIGIT_128: Final = 4  # $oldoffice$4 -- 128-bit RC4 key
 
 _WHERE_KEY_NODE: Final = "ObjectDataEncryptionKeyV2FNDX encryption blob"
 
@@ -357,10 +355,13 @@ def _rc4_hash(blob: bytes) -> _OneNoteHash:
     salt = cast("bytes", header["salt"])
     enc_v = cast("bytes", header["encrypted_verifier"])
     enc_vh = cast("bytes", header["encrypted_verifier_hash"])
-    digit = _RC4_DIGIT_128 if key_bits == _KEY_BITS_128 else _RC4_DIGIT_40
-    line = rc4legacy.rc4_cryptoapi_hash_line(digit, key_bits, salt, enc_v, enc_vh)
     opt_line = rc4legacy.unified_rc4_office_line(rc4legacy.Rc4Scheme.CRYPTOAPI, salt, key_bits, enc_v, enc_vh)
     where = "ObjectDataEncryptionKeyV2FNDX blob -> RC4 CryptoAPI EncryptionInfo"
+    digit = rc4legacy.rc4_cryptoapi_version_digit(key_bits)
+    if digit is None:
+        # $oldoffice$ can only say 40 or 128 bits; any other key size has just the self-describing line.
+        return _OneNoteHash(HashScheme.OLDOFFICE_RC4_SHA1, None, opt_line, where, f"legacy RC4 CryptoAPI SHA-1 with a {key_bits}-bit key; no hashcat mode handles this key size", opt_value=opt_line)
+    line = rc4legacy.rc4_cryptoapi_hash_line(digit, key_bits, salt, enc_v, enc_vh)
     return _OneNoteHash(HashScheme.OLDOFFICE_RC4_SHA1, _MODE_RC4_CRYPTOAPI, line, where, "legacy RC4 CryptoAPI SHA-1 (fast hash); crack with hashcat 9800", opt_value=opt_line)
 
 

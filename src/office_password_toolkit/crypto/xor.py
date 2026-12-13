@@ -22,11 +22,15 @@ non-iterated checksums, and the body transform is fully reversible from the
 password-derived array. These primitives exist to *collide* a matching
 password or to *bypass* the obfuscation entirely, not to slow-hash-crack.
 
-Passwords here are single-byte (ANSI) strings of length 0-15 -- NOT the
-UTF-16LE encoding used by newer Office crypto. For pure-ASCII input the byte
-value equals the character value; non-ASCII input is reduced to single bytes
-per [MS-OFFCRYPTO] Section 2.3.7.4 (out of scope for these helpers, which take
-the already-reduced latin-1 form).
+Passwords here are single-byte strings of length 1-15 -- NOT the UTF-16LE
+encoding used by newer Office crypto. The verifier, key and array functions take
+either already-reduced ``bytes`` or a ``str``, which they reduce with the Word
+low-byte rule (the identity for code points below U+0100). To test a Unicode
+password against a file, reduce it first with :func:`word_password_candidates`
+(Word, [MS-OFFCRYPTO] Section 2.3.7.4) or :func:`excel_password_candidates`
+(Excel, [MS-XLS] Section 2.2.9): both truncate to 15 bytes and return every
+reduction a reader has to try, because the writing system's ANSI code page is not
+recorded in the file.
 """
 
 from __future__ import annotations
@@ -95,14 +99,83 @@ _MATRIX_TOP: Final = 0x68
 _MAX_PASSWORD_LEN: Final = 15
 
 
-def _password_bytes(password: str) -> bytes:
-    """Reduce a password string to its single-byte (ANSI) form.
+# Windows ANSI code pages a legacy Office install could have used to reduce a
+# Unicode password, most common first. The file does not record which one applied.
+_ANSI_CODE_PAGES: Final[tuple[str, ...]] = (
+    "cp1252", "cp1250", "cp1251", "cp1253", "cp1254", "cp1255", "cp1256",
+    "cp1257", "cp1258", "cp874", "cp932", "cp936", "cp949", "cp950",
+)  # fmt: skip
 
-    Legacy XOR obfuscation operates on single-byte characters, not UTF-16LE.
-    We map via latin-1 (identity for code points 0x00-0xFF); callers needing
-    the full [MS-OFFCRYPTO] Section 2.3.7.4 locale reductions must pre-reduce.
+
+def _low_byte_reduction(password: str) -> bytes:
+    """Map each UTF-16 code unit to one byte: its low byte, or its high byte when the low byte is 0x00."""
+    units = password.encode("utf-16-le")
+    return bytes(units[index] or units[index + 1] for index in range(0, len(units), 2))
+
+
+def _password_bytes(password: str | bytes) -> bytes:
+    """Return the single-byte form of a password.
+
+    ``bytes`` are taken as already reduced. A ``str`` is reduced with the Word
+    low-byte rule of [MS-OFFCRYPTO] Section 2.3.7.4, which is the identity for code
+    points below U+0100. No truncation happens here: the 16-bit verifier is defined
+    for any length, and the key and array functions reject more than 15 bytes.
     """
-    return password.encode("latin-1", errors="replace")
+    if isinstance(password, bytes):
+        return password
+    return _low_byte_reduction(password)
+
+
+def reduce_password_low_byte(password: str) -> bytes:
+    """Reduce a Unicode password with the Word low-byte rule, truncated to 15 bytes.
+
+    [MS-OFFCRYPTO] Section 2.3.7.4, second approach (the one writers MUST use): for
+    each UTF-16 code unit take the least significant byte, unless that byte is 0x00,
+    in which case take the most significant byte.
+    """
+    return _low_byte_reduction(password)[:_MAX_PASSWORD_LEN]
+
+
+def reduce_password_ansi(password: str, code_page: str) -> bytes:
+    """Convert a Unicode password to one ANSI code page, truncated to 15 bytes.
+
+    Characters the code page cannot represent become ``?`` (0x3F), which is what the
+    Windows conversion writes. This is the first approach of [MS-OFFCRYPTO] Section
+    2.3.7.4 and the only one [MS-XLS] Section 2.2.9 defines for Excel.
+    """
+    return password.encode(code_page, errors="replace")[:_MAX_PASSWORD_LEN]
+
+
+def _unique_candidates(candidates: list[bytes]) -> tuple[bytes, ...]:
+    """Drop empty and repeated reductions while keeping the first-seen order."""
+    seen: set[bytes] = set()
+    ordered: list[bytes] = []
+    for candidate in candidates:
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            ordered.append(candidate)
+    return tuple(ordered)
+
+
+def excel_password_candidates(password: str) -> tuple[bytes, ...]:
+    """Every single-byte form Excel could have derived from ``password``.
+
+    [MS-XLS] Section 2.2.9 converts the Unicode password to the ANSI code page of
+    the system that wrote the file and truncates it; the result feeds the Method 1
+    verifier and the obfuscation array. One candidate is returned per code page.
+    """
+    return _unique_candidates([reduce_password_ansi(password, code_page) for code_page in _ANSI_CODE_PAGES])
+
+
+def word_password_candidates(password: str) -> tuple[bytes, ...]:
+    """Every single-byte form Word could have derived from ``password``.
+
+    [MS-OFFCRYPTO] Section 2.3.7.4 requires a reader to try both the low-byte
+    reduction and the ANSI code-page conversion and to accept the password when
+    either reproduces the stored verifier.
+    """
+    ansi = [reduce_password_ansi(password, code_page) for code_page in _ANSI_CODE_PAGES]
+    return _unique_candidates([reduce_password_low_byte(password), *ansi])
 
 
 def _ror8(value: int) -> int:
@@ -122,7 +195,7 @@ def _xor_ror(byte1: int, byte2: int) -> int:
     return _ror8(byte1 ^ byte2)
 
 
-def password_verifier_method1(password: str) -> int:
+def password_verifier_method1(password: str | bytes) -> int:
     """Return the 16-bit XOR-obfuscation verifier for ``password``.
 
     Implements ``CreatePasswordVerifier_Method1`` ([MS-OFFCRYPTO] Section 2.3.7.1):
@@ -142,7 +215,7 @@ def password_verifier_method1(password: str) -> int:
     return verifier ^ _XOR_FINAL
 
 
-def create_xor_key_method1(password: str) -> int:
+def create_xor_key_method1(password: str | bytes) -> int:
     """Return the 16-bit ``XorKey`` for ``password``.
 
     Implements ``CreateXorKey_Method1`` ([MS-OFFCRYPTO] Section 2.3.7.2): seed
@@ -170,7 +243,7 @@ def create_xor_key_method1(password: str) -> int:
     return xor_key & 0xFFFF
 
 
-def create_xor_array_method1(password: str) -> bytes:
+def create_xor_array_method1(password: str | bytes) -> bytes:
     """Return the 16-byte obfuscation array for ``password``.
 
     Implements ``CreateXorArray_Method1`` ([MS-OFFCRYPTO] Section 2.3.7.2): the
@@ -214,7 +287,7 @@ def create_xor_array_method1(password: str) -> bytes:
     return bytes(obf)
 
 
-def password_verifier_method2(password: str) -> int:
+def password_verifier_method2(password: str | bytes) -> int:
     """Return the 32-bit Word XOR-obfuscation verifier (``FibBase.lKey``).
 
     Implements ``CreatePasswordVerifier_Method2`` ([MS-OFFCRYPTO] Section 2.3.7.4):

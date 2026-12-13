@@ -26,10 +26,11 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
+import olefile
+
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
-
-    import olefile
+    from pathlib import Path
 
 # --- Header constants ([MS-CFB] Section 2.2) -----------------------------------
 _SIGNATURE: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -182,6 +183,12 @@ def read_tree(ole: olefile.OleFileIO) -> CfbNode:
     root = CfbNode(name=_ROOT_NAME, is_storage=True, clsid=_clsid_bytes(root_entry.clsid), state_bits=int(root_entry.dwUserFlags), modified=int(root_entry.modifyTime))
     root.children = _read_children(ole, root_entry, [])
     return root
+
+
+def load(source: Path | bytes) -> CfbNode:
+    """Read a compound file, given as a path or as its bytes, into a :class:`CfbNode` tree."""
+    with olefile.OleFileIO(source if isinstance(source, bytes) else str(source)) as ole:
+        return read_tree(ole)
 
 
 def _read_children(ole: olefile.OleFileIO, entry: olefile.OleDirectoryEntry, path: list[str]) -> list[CfbNode]:

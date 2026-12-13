@@ -57,6 +57,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Word `.doc`: editing restrictions are read from the correct document-properties field (the verifier is at offset 78 of the properties, not 80). Unprotected documents are no longer reported as restricted or rewritten by `unlock` / `bypass`, protected ones are fully cleared including formatting restrictions, and change tracking and "read-only recommended" are no longer reported as protection.
+- Legacy RC4 files with 48- or 56-bit keys are no longer given a hashcat 9800 line that can never crack; they are reported as having no hashcat mode and still decrypt with a known password. 40-bit `.doc` / `.xls` hash lines no longer carry the optional token that made hashcat reject the correct password on some workbooks.
+- Excel `.xls`: range passwords are found and removed (the record id and layout were wrong); sheets and workbooks protected without a password are reported from the real lock records and unlocked by `bypass`; protection behind XOR obfuscation or the built-in default password is listed and removed; and XOR-obfuscated workbooks no longer show gates read from scrambled bytes.
+- Decrypting `.doc` / `.xls` also decrypts the shared-workbook revision log and pivot caches and restores encrypted document properties as real streams.
+- Encrypted Excel 5.0/95 and Word 6.0/95 files are reported as encrypted in an unsupported format instead of unprotected.
+- XOR-obfuscated files open with passwords longer than 15 characters and with non-Latin passwords, following the specification's reduction rules.
+- A compound file that cannot be opened (truncated, damaged, or only a signature) is reported as unreadable by every command; it used to read as "No protection", and `bypass` used to copy it.
 - PST/OST: decoded stores carry valid header checksums; the decode step used to change the header and leave its checksum stale, so strict readers rejected every output.
 - PST/OST: `.ost` files in the Outlook 2013+ 4K-page layout are read with the right page geometry. Stores with compressed blocks are reported and never rewritten.
 - PST/OST: a store with no password is no longer reported as "bypassed" with an identical copy; `opt unlock` still writes its decoded copy.
