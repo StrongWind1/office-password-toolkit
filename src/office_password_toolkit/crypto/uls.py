@@ -24,6 +24,7 @@ confirmed against thewd-hub/source ``aspwsupport.cpp`` (v1.01, (C)thewd).
 from __future__ import annotations
 
 import logging
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -46,6 +47,7 @@ _BLOCK_SIZE: int = 8
 _JET4_FIELD_SIZE: int = 40
 _JET3_FIELD_SIZE: int = 16
 _WORKGROUP_BLOCKS: int = 12
+_WORKGROUP_PAYLOAD_OFFSET: int = 1  # the Admins SID is a 0x01 marker byte followed by the encrypted identity
 _UTF16LE_CHAR_SIZE: int = 2
 _PID_MAGIC: int = 0x7FA52EBD
 _PID_MARKER_FF: int = 0xFF
@@ -171,13 +173,19 @@ def _decode_workgroup_payload(payload: bytes) -> WorkgroupIdentity | None:
     )
 
 
-def decode_workgroup_identity(sid_blob: bytes, *, jet3: bool = False) -> WorkgroupIdentity | None:
-    """Decode the Admins group SID to recover the workgroup WID, name, and organisation."""
-    skip = 1 if jet3 else _UTF16LE_CHAR_SIZE
-    payload_size = _WORKGROUP_BLOCKS * _BLOCK_SIZE
-    if len(sid_blob) < skip + payload_size:
+def decode_workgroup_identity(sid_blob: bytes, *, jet3: bool | None = None) -> WorkgroupIdentity | None:
+    """Decode the Admins group SID to recover the workgroup WID, name, and organisation.
+
+    The SID is a one-byte marker followed by the encrypted identity. It is
+    decoded the same way for Jet 3 and Jet 4, so ``jet3`` is deprecated and
+    has no effect.
+    """
+    if jet3 is not None:
+        warnings.warn("the 'jet3' argument of decode_workgroup_identity() is deprecated and ignored; the Admins SID is decoded the same way for every Jet version", DeprecationWarning, stacklevel=2)
+    end = _WORKGROUP_PAYLOAD_OFFSET + _WORKGROUP_BLOCKS * _BLOCK_SIZE
+    if len(sid_blob) < end:
         return None
-    return _decode_workgroup_payload(sid_blob[skip : skip + payload_size])
+    return _decode_workgroup_payload(sid_blob[_WORKGROUP_PAYLOAD_OFFSET:end])
 
 
 # --- PID recovery ------------------------------------------------------------
@@ -578,15 +586,14 @@ def parse_mdw(data: bytes) -> MdwFile | None:
 
     accounts: list[MdwAccount] = []
     workgroup: WorkgroupIdentity | None = None
-    payload_size = _WORKGROUP_BLOCKS * _BLOCK_SIZE
     for row in jet.rows(pages):
         decoded = _account(layout, table, row)
         if decoded is None:
             continue
         account, sid = decoded
         accounts.append(account)
-        if account.is_group and account.name == _ADMINS_GROUP and len(sid) > payload_size:
-            workgroup = _decode_workgroup_payload(sid[1 : 1 + payload_size])
+        if account.is_group and account.name == _ADMINS_GROUP:
+            workgroup = decode_workgroup_identity(sid)
 
     if len(accounts) != table.row_count:
         logger.warning("MSysAccounts declares %d rows but %d were decoded; the account list may be incomplete", table.row_count, len(accounts))

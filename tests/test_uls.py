@@ -142,21 +142,57 @@ class TestJet3Password:
         assert decode_password(blank, jet3=True) == ""
 
 
+# --- Workgroup identity ------------------------------------------------------
+# Admins group SID read from tests/corpus/lab/o2003__system_plain.mdw: a 0x01
+# marker byte, 12 encrypted blocks, and the first 5 bytes of a 13th. A default
+# workgroup stores each of its three identity fields as a single space.
+
+_DEFAULT_ADMINS_SID = bytes.fromhex("01db879320814fab38df561a17236a4b1172cc76e4776cb172df561a17236a4b11df561a17236a4b11df561a17236a4b11df561a17236a4b1172cc76e4776cb172df561a17236a4b11df561a17236a4b11df561a17236a4b11df561a17236a4b11df561a1723")
+_DEFAULT_IDENTITY = WorkgroupIdentity(workgroup_id=" ", owner_name=" ", organisation=" ")
+_SYNTH_IDENTITY = WorkgroupIdentity(workgroup_id="WG-1234", owner_name="Example Owner", organisation="Example Org")
+
+
+def _admins_sid(identity: WorkgroupIdentity) -> bytes:
+    """Build an Admins SID as the engine does: marker byte, then the encrypted identity cut to 101 bytes.
+
+    The three fields sit at fixed offsets in a space-padded buffer, each followed by a NUL.
+    """
+    from office_password_toolkit.crypto.uls import _WORKGROUP_IDENTITY_KEY
+
+    plain = bytearray(b" " * 104)
+    for offset, text in ((0x00, identity.workgroup_id), (0x15, identity.owner_name), (0x3D, identity.organisation)):
+        plain[offset : offset + len(text) + 1] = text.encode("ascii") + b"\x00"
+    cipher = b"".join(tripledes_ecb_encrypt(_WORKGROUP_IDENTITY_KEY, bytes(plain[i : i + 8])) for i in range(0, len(plain), 8))
+    return b"\x01" + cipher[:101]
+
+
 class TestWorkgroupIdentity:
-    """Verify workgroup identity 3DES decode."""
+    """Verify workgroup identity decode from the Admins group SID."""
 
-    def test_decode_returns_dataclass(self) -> None:
-        fake_sid = b"\x01\x00" + b"\x00" * (_WORKGROUP_BLOCKS_COUNT * 8)
-        result = decode_workgroup_identity(fake_sid)
+    def test_engine_written_sid(self) -> None:
+        assert decode_workgroup_identity(_DEFAULT_ADMINS_SID) == _DEFAULT_IDENTITY
+
+    def test_builder_reproduces_engine_written_sid(self) -> None:
+        assert _admins_sid(_DEFAULT_IDENTITY) == _DEFAULT_ADMINS_SID
+
+    def test_known_identity(self) -> None:
+        assert decode_workgroup_identity(_admins_sid(_SYNTH_IDENTITY)) == _SYNTH_IDENTITY
+
+    def test_matches_parse_mdw(self) -> None:
+        result = parse_mdw(_MDW_PLAIN.read_bytes())
         assert result is not None
-        assert isinstance(result, WorkgroupIdentity)
+        assert result.workgroup == decode_workgroup_identity(_DEFAULT_ADMINS_SID)
 
-    def test_short_sid_returns_none(self) -> None:
-        assert decode_workgroup_identity(b"\x01\x02") is None
+    @pytest.mark.parametrize("jet3", [True, False])
+    def test_jet3_argument_is_deprecated_and_ignored(self, jet3: bool) -> None:
+        with pytest.warns(DeprecationWarning, match="jet3"):
+            assert decode_workgroup_identity(_DEFAULT_ADMINS_SID, jet3=jet3) == _DEFAULT_IDENTITY
 
+    def test_sid_without_a_full_payload_returns_none(self) -> None:
+        assert decode_workgroup_identity(_DEFAULT_ADMINS_SID[:96]) is None
 
-# Constant for test use.
-_WORKGROUP_BLOCKS_COUNT = 12
+    def test_builtin_two_byte_sid_returns_none(self) -> None:
+        assert decode_workgroup_identity(b"\x02\x01") is None
 
 
 class TestPidDecode:
@@ -238,7 +274,6 @@ _SYNTH_KEY = 0x5A3C9E17
 _SLOT_DELETED = 0xC000
 _SLOT_POINTER = 0x4000
 _SLOT_RELOCATED = 0x8000
-_SYNTH_IDENTITY = WorkgroupIdentity(workgroup_id="WG-1234", owner_name="Example Owner", organisation="Example Org")
 _ACCOUNTS_TABLE_PAGE = 2
 _OTHER_TABLE_PAGE = 1
 
@@ -303,12 +338,6 @@ def _synth_file(layout, version, pages):
 
 def _synth_workgroup(layout, version, *, declared_rows=5):
     """Five live accounts over three data pages, plus rows that must not be reported."""
-    from office_password_toolkit.crypto.uls import _WORKGROUP_IDENTITY_KEY
-
-    plain = bytearray(96)
-    for offset, text in ((0x00, _SYNTH_IDENTITY.workgroup_id), (0x15, _SYNTH_IDENTITY.owner_name), (0x3D, _SYNTH_IDENTITY.organisation)):
-        plain[offset : offset + len(text)] = text.encode("ascii")
-    identity = b"".join(tripledes_ecb_encrypt(_WORKGROUP_IDENTITY_KEY, bytes(plain[i : i + 8])) for i in range(0, 96, 8))
 
     def row(name, **fields):
         return _synth_row(layout, name, **fields)
@@ -321,7 +350,7 @@ def _synth_workgroup(layout, version, *, declared_rows=5):
             layout,
             _ACCOUNTS_TABLE_PAGE,
             [
-                (0, row("Admins", group=True, sid=b"\x00" + identity + b"\x00" * 5)),
+                (0, row("Admins", group=True, sid=_admins_sid(_SYNTH_IDENTITY))),
                 (0, row("Users", group=True)),
                 (_SLOT_DELETED, row("ghost", password="Dead")),
                 (0, row("alice", password="Secret1", sid=encode_sid("PidAlice", "alice"))),
