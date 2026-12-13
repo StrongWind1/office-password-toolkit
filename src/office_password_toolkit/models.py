@@ -123,6 +123,7 @@ class HashScheme(StrEnum):
     OLDOFFICE_RC4_SHA1 = "oldoffice-rc4-sha1"  # $oldoffice$3/4 -> hashcat 9800
     OFFICE_SHEETPROT = "office-sheetprot"  # $office$2016 -> hashcat 25300
     ODF = "odf"  # $odf$ -> hashcat 18400/18600
+    ODF_PROTECT = "odf-protect"  # ODF sheet/section/structure protection key or modify-password verifier
     VBA_SHA1 = "vba-sha1"  # sha1($pass.$salt) -> hashcat 110
     # --- no hashcat mode (custom format) ---
     MSISAM = "msisam"  # $office-msisam$ (MD5/SHA-1 + RC4, Money 2002+) -- no hashcat mode

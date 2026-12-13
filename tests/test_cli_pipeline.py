@@ -107,6 +107,17 @@ class TestUnlockDoesNotPretend:
         assert result.exit_code == EXIT_UNRECOVERABLE
         assert "not recoverable" in result.stderr
 
+    def test_key_encrypted_file_is_not_a_crack_job(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        keyed = Gate(gate=GateType.OPEN, recovery=RecoveryClass.NONE, note="OpenPGP-wrapped key")
+        monkeypatch.setattr(OleHandler, "gates", lambda _self, _path: [keyed])
+        info = runner.invoke(cli.app, ["info", str(_XOR_DOC)])
+        assert "not recoverable" in info.stderr
+        assert "Crack with" not in info.stderr
+        unlock = runner.invoke(cli.app, ["unlock", str(_XOR_DOC), "-o", str(tmp_path / "o.doc")])
+        assert unlock.exit_code == EXIT_UNRECOVERABLE
+        decrypt = runner.invoke(cli.app, ["advanced", "decrypt", str(_XOR_DOC), str(tmp_path / "d.doc"), "-p", "x"])
+        assert decrypt.exit_code == EXIT_UNRECOVERABLE
+
     def test_unrecognised_file_is_not_called_unprotected(self, tmp_path: Path) -> None:
         rtf = tmp_path / "report.doc"
         rtf.write_bytes(rb"{\rtf1\ansi{\*\passwordhash 0100000}hello}")
@@ -269,6 +280,11 @@ class TestLabelsAndTags:
 
 
 class TestHashSelection:
+    def test_crackable_document_open_hash_leads_over_one_hashcat_cannot_load(self) -> None:
+        short = ExtractedHash(scheme=HashScheme.ODF, hashcat_mode=None, value="short-member")
+        body = ExtractedHash(scheme=HashScheme.ODF, hashcat_mode=18400, value="content-xml")
+        assert cli._hash_lines([short, body], use_unified=False) == ["content-xml", "short-member"]
+
     def test_document_open_hash_leads(self) -> None:
         vba = ExtractedHash(scheme=HashScheme.VBA_SHA1, hashcat_mode=110, value="vba-line", gate=GateType.VBA_PROJECT)
         opening = ExtractedHash(scheme=HashScheme.OFFICE_2013, hashcat_mode=9600, value="open-line", opt_value="open-unified")
