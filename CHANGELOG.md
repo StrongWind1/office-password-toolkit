@@ -57,6 +57,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- ODF: decrypting a LibreOffice whole-package encrypted document writes the document itself instead of its encrypted wrapper, so sheet and section protection inside it is found and can be stripped. This shape is what current LibreOffice writes by default.
+- ODF: files encrypted with Blowfish decrypt with the correct password and their hash lines load in hashcat mode 18600; a missing `manifest:key-size` now takes the specification default instead of 0.
+- ODF: a correct password is no longer rejected for members that compress to under 1 KB (the checksum is taken over the unpadded data), `content.xml` is the first hash emitted, and a hashcat mode is given only to lines hashcat can crack.
+- ODF: a password to modify is detected and its hash extracted (hashcat 12000); workbook structure protection is detected; every protected sheet and section is reported individually, including in page headers and embedded objects; and their protection keys are extracted as hash lines.
+- ODF: stripping protection removes exactly what was reported, clears the structure-protection flag, works with any namespace prefixes, and no longer alters a table of contents.
+- ODF: a document encrypted for an OpenPGP key or with an unrecognised algorithm is reported as not recoverable with a password instead of as a crackable hash.
+- ODF: a large media member no longer makes a package appear unencrypted or unprotected, and damaged packages are reported as unreadable.
+- ODF: documents that rely on the legacy StarOffice / OpenOffice.org SHA-1 start key decrypt.
 - Access: the VBA project lock is read from the live project through the database catalog and reported only when the project is actually protected. A raw search for `DPB=` used to pick up stale copies on unused pages and flag every database that merely contained a project.
 - Access: page-encoded Jet databases are read through their decoded pages, so their VBA lock and linked-table passwords are no longer missed. They are reported with a "page encoding" gate, not as password-protected, and `bypass` / `unlock` write the decoded database.
 - Access: `bypass` and `unlock` remove a Jet database password and unlock a locked VBA project in `.mdb` and `.accdb`; they used to copy the file unchanged.

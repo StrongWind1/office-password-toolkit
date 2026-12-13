@@ -458,7 +458,7 @@ def test_iteration_count_outside_the_hashcat_token_gets_no_mode() -> None:
 
 def test_real_modify_password_is_a_gate_with_a_hash() -> None:
     gates = HANDLER.gates(REAL_MODIFY)
-    assert [(gate.gate, gate.recovery, gate.scheme, gate.hashcat_mode) for gate in gates] == [(GateType.MODIFY, RecoveryClass.STRIP, HashScheme.ODF, 12000)]
+    assert [(gate.gate, gate.recovery, gate.scheme, gate.hashcat_mode) for gate in gates] == [(GateType.MODIFY, RecoveryClass.STRIP, HashScheme.ODF_PROTECT, 12000)]
     assert "ModifyPasswordInfo" in gates[0].where
     hashes = HANDLER.extract(REAL_MODIFY)
     assert [(found.gate, found.hashcat_mode, found.value) for found in hashes] == [(GateType.MODIFY, 12000, "sha1:100000:ZbgkZQUNLGIrVsu3BK1uEg==:/00jNcJ6UitBkYNaeRf4EA==")]
@@ -493,7 +493,7 @@ def test_structure_and_each_sheet_are_reported() -> None:
     assert all(gate.recovery is RecoveryClass.STRIP for gate in gates)
     assert ["Sheet1" in gates[1].where, "Second" in gates[2].where, "NoPassword" in gates[3].where] == [True, True, True]
     # A key is reported as a hash; the sheet protected without a password has none.
-    assert [gate.scheme for gate in gates] == [HashScheme.ODF, HashScheme.ODF, HashScheme.ODF, None]
+    assert [gate.scheme for gate in gates] == [HashScheme.ODF_PROTECT, HashScheme.ODF_PROTECT, HashScheme.ODF_PROTECT, None]
     assert "no password verifier" in gates[3].note
 
 
@@ -517,7 +517,7 @@ def test_the_two_corpus_keys_use_different_password_encodings() -> None:
     assert (sheet.gate, section.gate) == (GateType.PROTECT_SHEET, GateType.SECTION)
     assert sheet.hashcat_mode is None
     assert section.hashcat_mode is None
-    assert HANDLER.gates(SHEET)[0].scheme is HashScheme.ODF
+    assert HANDLER.gates(SHEET)[0].scheme is HashScheme.ODF_PROTECT
     assert "170" in HANDLER.gates(SHEET)[0].note
     assert "100" in HANDLER.gates(SHEET)[0].note
 

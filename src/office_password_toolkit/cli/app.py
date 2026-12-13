@@ -270,6 +270,7 @@ _SCHEME_HUMAN_NAMES: Final[dict[HashScheme, str]] = {
     HashScheme.OLDOFFICE_RC4_SHA1: "RC4/SHA-1",
     HashScheme.OFFICE_SHEETPROT: "SHA-512",
     HashScheme.ODF: "ODF",
+    HashScheme.ODF_PROTECT: "ODF",
     HashScheme.VBA_SHA1: "SHA-1",
     HashScheme.MSISAM: "MSISAM",
 }
@@ -550,6 +551,8 @@ def _file_status_word(gates: list[Gate]) -> str:
 
 def _describe_open_gate(gate: Gate) -> str:
     """Describe a document-open encryption gate in human terms."""
+    if gate.recovery is RecoveryClass.NONE:
+        return "Encrypted with a key that is not a password — not recoverable"
     scheme_name = _SCHEME_HUMAN_NAMES.get(gate.scheme, "") if gate.scheme is not None else ""
     qualifier = f" ({scheme_name})" if scheme_name else ""
     return f"Document-open password{qualifier}"
@@ -619,6 +622,8 @@ def _action_hint(gates: list[Gate], path: Path) -> str:
     if not open_gates or open_gates[0].recovery in _STRIPPABLE_RECOVERIES:
         return f"Run: opt unlock {path.name}"
     gate = open_gates[0]
+    if gate.recovery is RecoveryClass.NONE:
+        return "Not recoverable with a password."
     if gate.hashcat_mode is not None:
         return f"Crack with hashcat -m {gate.hashcat_mode}, or: opt unlock -p <password>"
     return "No hashcat mode exists for this scheme. With the password: opt unlock -p <password>"
@@ -981,7 +986,10 @@ def _hash_lines(hashes: list[ExtractedHash], *, use_unified: bool) -> list[str]:
     The document-open hash is the crack target, so it leads; hashes of other
     gates (macro project, sheet protection) follow in extraction order.
     """
-    ordered = [h for h in hashes if h.gate is GateType.OPEN] + [h for h in hashes if h.gate is not GateType.OPEN]
+    opening = [h for h in hashes if h.gate is GateType.OPEN]
+    # Among several document-open hashes (one per encrypted member), one that a
+    # cracker can load is the useful one to lead with.
+    ordered = [h for h in opening if h.hashcat_mode is not None] + [h for h in opening if h.hashcat_mode is None] + [h for h in hashes if h.gate is not GateType.OPEN]
     return [h.opt_value if use_unified and h.opt_value is not None else h.value for h in ordered]
 
 
@@ -1259,6 +1267,20 @@ def _unlock_decode_mdw(path: Path) -> bool:
     return found
 
 
+def _unrecoverable_reason(gates: list[Gate]) -> str | None:
+    """Say why no password can open this file, or ``None`` when a password can.
+
+    Rights management keeps the content key on a server or in a certificate, and
+    a document encrypted for an OpenPGP key (or with a scheme that involves no
+    password at all) has nothing to crack either.
+    """
+    if any(g.gate is GateType.IRM and g.recovery is RecoveryClass.NONE for g in gates):
+        return "Rights management (IRM) — not recoverable: the content key is held off-file."
+    if any(g.gate is GateType.OPEN and g.recovery is RecoveryClass.NONE for g in gates):
+        return "Encrypted with a key that is not a password — not recoverable."
+    return None
+
+
 def _has_open_password(result: DetectResult, gates: list[Gate]) -> bool:
     """Report whether a password can open more of this file than a strip can.
 
@@ -1284,8 +1306,8 @@ def _unlock_decrypt(source: Path, password: str | None, wordlist: Path | None, t
     if not _has_open_password(result, gates):
         logger.debug("no open password, skipping decrypt step")
         return None, EXIT_OK
-    if any(g.gate is GateType.IRM and g.recovery is RecoveryClass.NONE for g in gates):
-        logger.debug("IRM/RMS detected, skipping decrypt step")
+    if _unrecoverable_reason(gates) is not None:
+        logger.debug("no password protects this file, skipping decrypt step")
         return None, EXIT_UNRECOVERABLE
 
     decrypt_target = tmp_dir / f"decrypted{source.suffix}"
@@ -1343,8 +1365,9 @@ def _unlock_one_file(path: Path, request: _UnlockRequest, stats: _UnlockStats) -
         _err.print("  No protection, nothing to do.")
         stats.skipped_no_protection += 1
         return EXIT_OK
-    if any(g.gate is GateType.IRM and g.recovery is RecoveryClass.NONE for g in gates):
-        _err.print("  [yellow]Rights management (IRM) — not recoverable.[/]")
+    unrecoverable = _unrecoverable_reason(gates)
+    if unrecoverable is not None:
+        _err.print(f"  [yellow]{unrecoverable}[/]")
         stats.skipped_not_recoverable += 1
         return EXIT_UNRECOVERABLE
 
@@ -1896,9 +1919,10 @@ def adv_decrypt(
     result = detect_file(path)
     gates = _get_gates(path)
 
-    # Bail early on IRM/RMS -- the content key is held off-file.
-    if any(g.gate is GateType.IRM and g.recovery is RecoveryClass.NONE for g in gates):
-        _err.print("[yellow]Rights-managed (IRM/RMS): the content key is held off-file; not recoverable.[/]")
+    # Bail early when no password protects the file -- the content key is held elsewhere.
+    unrecoverable = _unrecoverable_reason(gates)
+    if unrecoverable is not None:
+        _err.print(f"[yellow]{unrecoverable}[/]")
         raise typer.Exit(code=EXIT_UNRECOVERABLE)
 
     # Bail if no password opens anything here -- bypass is the right tool then.

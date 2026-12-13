@@ -544,7 +544,7 @@ def _protection_gate(protection: _Protection) -> Gate:
 
 def _verifier_scheme(verifier: odf.OdfHashLine) -> HashScheme:
     """Return the hash scheme a verifier line belongs to."""
-    return HashScheme.OFFICE_SHEETPROT if verifier.office_protect else HashScheme.ODF
+    return HashScheme.OFFICE_SHEETPROT if verifier.office_protect else HashScheme.ODF_PROTECT
 
 
 # --- XML rewriters (byte-accurate, no DOM round-trip) ---
