@@ -48,7 +48,7 @@ from base64 import b64decode, b64encode
 from typing import TYPE_CHECKING, Final
 
 from office_password_toolkit.crypto import hashes
-from office_password_toolkit.crypto.xor import password_verifier_method1, password_verifier_method2
+from office_password_toolkit.crypto.xor import password_verifier_method1, password_verifier_method2, reduce_password_low_byte
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -124,7 +124,6 @@ _CRYPT_SPIN_MAX: Final = 5_000_000
 _BASE64_QUANTUM: Final = 4
 
 # Word keeps only the first 15 characters of a document-protection password.
-_WORD_KEY_MAX_CHARS: Final = 15
 
 # --- Legacy 16-bit verifier ([MS-OFFCRYPTO] Section 2.3.7.1) ---
 
@@ -315,11 +314,10 @@ def word_legacy_key(password: str) -> int:
     ([MS-OFFCRYPTO] Section 2.3.7.4) -- the same 32-bit value a ``.doc`` stores in
     ``lKeyProtDoc``. An empty password gives key 0.
     """
-    units = password.encode("utf-16-le")
-    reduced = bytes(units[index] or units[index + 1] for index in range(0, len(units), 2))[:_WORD_KEY_MAX_CHARS]
+    reduced = reduce_password_low_byte(password)
     if not reduced:
         return 0
-    return password_verifier_method2(reduced.decode("latin-1"))
+    return password_verifier_method2(reduced)
 
 
 def crypt_protection_hash(password: str, salt: bytes, spin_count: int, algorithm_name: str) -> bytes:

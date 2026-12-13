@@ -922,8 +922,9 @@ def test_agile_tuple_hashcat_rejects_gets_no_mode(tmp_path: Path) -> None:
     assert (gate.scheme, gate.hashcat_mode) == (HashScheme.OFFICE_2010, None)
     (extracted,) = HANDLER.extract(path)
     assert (extracted.scheme, extracted.hashcat_mode) == (HashScheme.OFFICE_2010, None)
-    assert extracted.value.startswith("$office$*2010*250000*128*16*")
-    assert extracted.opt_value.startswith("$office-open$*sha1*aes128*cbc*250000*")
+    # No hashcat mode means no hashcat-format line: only the self-describing one exists.
+    assert extracted.value.startswith("$office-open$*sha1*aes128*cbc*250000*")
+    assert extracted.opt_value == extracted.value
 
 
 # --- the provider is chosen by the structure at 0x299, not by the format byte --------------

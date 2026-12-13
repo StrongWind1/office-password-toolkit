@@ -206,8 +206,6 @@ _FLAG_CRYPTOAPI: Final = 0x04
 
 # --- hashcat modes for each routed scheme ---------------------------------
 _MODE_AGILE_2013: Final = 9600  # agile SHA-512 / AES-256 -> $office$*2013
-_MODE_AGILE_2010: Final = 9500  # agile SHA-1 / AES-128 -> $office$*2010
-_MODE_STANDARD_2007: Final = 9400  # standard AES-ECB / SHA-1 -> $office$*2007
 _MODE_RC4_CRYPTOAPI: Final = 9800  # RC4 CryptoAPI SHA-1 -> $oldoffice$3/4
 
 # Agile tuple discriminators used to pick the hashcat proxy (mirrors ecma376).
@@ -323,24 +321,29 @@ def _agile_hash(info: ecma376.EncryptionInfo) -> _OneNoteHash:
     """Route a parsed agile descriptor to its hash line ([MS-OFFCRYPTO] Section 2.3.4.10).
 
     SHA-512/AES-256 is the OneNote 2013+ default (hashcat 9600); SHA-1/AES-128 is
-    the 2010 tuple (9500). Any other agile tuple has no hashcat mode, so it falls
-    back to the generalized ``$office-open$`` line, which a conforming cracker can
-    still ingest.
+    the 2010 tuple (9500). Whether hashcat loads the exact parameters is decided
+    by :func:`ecma376.hashcat_mode`; a descriptor it does not load has only the
+    self-describing ``$office-open$`` line.
     """
     algo = info.hash_algorithm.upper().replace("-", "")
     where = "ObjectDataEncryptionKeyV2FNDX blob -> agile <encryption> descriptor"
     opt_line = ecma376.unified_office_line(info)
-    if algo == "SHA512" and info.key_bits == _KEY_BITS_256:
-        return _OneNoteHash(HashScheme.OFFICE_2013, _MODE_AGILE_2013, ecma376.office_hash_line(info), where, "OneNote 2013+ agile SHA-512/AES-256; crack with hashcat 9600", opt_value=opt_line)
-    if algo == "SHA1" and info.key_bits == _KEY_BITS_128:
-        return _OneNoteHash(HashScheme.OFFICE_2010, _MODE_AGILE_2010, ecma376.office_hash_line(info), where, "agile SHA-1/AES-128; crack with hashcat 9500", opt_value=opt_line)
-    return _OneNoteHash(HashScheme.OFFICE_2013, None, opt_line, where, "non-standard agile tuple; unified $office$ line, no hashcat mode", opt_value=opt_line)
+    mode = ecma376.hashcat_mode(info)
+    scheme = HashScheme.OFFICE_2010 if algo == "SHA1" and info.key_bits == _KEY_BITS_128 else HashScheme.OFFICE_2013
+    if mode is None:
+        return _OneNoteHash(scheme, None, opt_line, where, "agile parameters no hashcat mode loads; self-describing $office-open$ line only", opt_value=opt_line)
+    note = "OneNote 2013+ agile SHA-512/AES-256; crack with hashcat 9600" if mode == _MODE_AGILE_2013 else "agile SHA-1/AES-128; crack with hashcat 9500"
+    return _OneNoteHash(scheme, mode, ecma376.office_hash_line(info), where, note, opt_value=opt_line)
 
 
 def _standard_hash(info: ecma376.EncryptionInfo) -> _OneNoteHash:
     """Route a parsed standard descriptor to its ``$office$*2007`` line (hashcat 9400)."""
     where = "ObjectDataEncryptionKeyV2FNDX blob -> standard EncryptionInfo"
-    return _OneNoteHash(HashScheme.OFFICE_2007, _MODE_STANDARD_2007, ecma376.office_hash_line(info), where, "ECMA-376 standard SHA-1/AES-ECB; crack with hashcat 9400", opt_value=ecma376.unified_office_line(info))
+    opt_line = ecma376.unified_office_line(info)
+    mode = ecma376.hashcat_mode(info)
+    if mode is None:
+        return _OneNoteHash(HashScheme.OFFICE_2007, None, opt_line, where, "ECMA-376 standard encryption with parameters hashcat 9400 does not load; self-describing $office-open$ line only", opt_value=opt_line)
+    return _OneNoteHash(HashScheme.OFFICE_2007, mode, ecma376.office_hash_line(info), where, "ECMA-376 standard SHA-1/AES-ECB; crack with hashcat 9400", opt_value=opt_line)
 
 
 def _rc4_hash(blob: bytes) -> _OneNoteHash:

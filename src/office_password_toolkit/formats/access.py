@@ -72,6 +72,7 @@ from office_password_toolkit.crypto.ecma376 import (
     _fit,
     _hashlib_name,
     _iterate_agile_hash,
+    hashcat_mode,
     office_hash_line,
     parse_encryption_info,
     unified_office_line,
@@ -151,14 +152,8 @@ _FLAG_AES: int = 0x20
 _ALG_ID_RC4: int = 0x6801
 
 # hashcat modes, and what each parser accepts (hashcat ``module_09400.c`` .. ``module_09800.c``).
-_HASHCAT_MODE_STANDARD_2007: int = 9400  # $office$*2007: SHA-1 verifier (20 bytes), 128/256-bit key, 16-byte salt
-_HASHCAT_MODE_AGILE_2010: int = 9500  # $office$*2010: SHA-1, AES-128, spin 100000, 16-byte salt
-_HASHCAT_MODE_AGILE_2013: int = 9600  # $office$*2013: SHA-512, AES-256, spin 100000, 16-byte salt
 _HASHCAT_MODE_RC4_CRYPTOAPI: int = 9800  # $oldoffice$3 (40-bit) / $oldoffice$4 (128-bit)
 _HASHCAT_MODE_VBA: int = 110  # sha1($pass.$salt) VBA project verifier
-_HASHCAT_SPIN_COUNT: int = 100000
-_HASHCAT_SALT_SIZE: int = 16
-_HASHCAT_VERIFIER_HASH_SIZE: int = 20
 _KEY_BITS_40: int = 40
 _KEY_BITS_128: int = 128
 _KEY_BITS_256: int = 256
@@ -567,22 +562,21 @@ def _is_aes_cbc(info: EncryptionInfo) -> bool:
 def _agile_scheme(info: EncryptionInfo) -> tuple[HashScheme | None, int | None]:
     """Map an agile descriptor to its hash scheme and, when hashcat accepts the line, its mode.
 
-    hashcat 9500 takes only SHA-1 / AES-128 and 9600 only SHA-512 / AES-256,
-    both with spin count 100000 and a 16-byte salt.
+    The scheme names the family (SHA-1 / AES-128 or SHA-512 / AES-256); whether a
+    hashcat mode exists for the exact parameters is decided in one place,
+    :func:`office_password_toolkit.crypto.ecma376.hashcat_mode`.
     """
     hash_name = _hashlib_name(info.hash_algorithm)
-    accepted = _is_aes_cbc(info) and info.spin_count == _HASHCAT_SPIN_COUNT and info.salt_size == _HASHCAT_SALT_SIZE
     if hash_name == "sha1" and info.key_bits == _KEY_BITS_128:
-        return HashScheme.OFFICE_2010, _HASHCAT_MODE_AGILE_2010 if accepted else None
+        return HashScheme.OFFICE_2010, hashcat_mode(info)
     if hash_name == "sha512" and info.key_bits == _KEY_BITS_256:
-        return HashScheme.OFFICE_2013, _HASHCAT_MODE_AGILE_2013 if accepted else None
+        return HashScheme.OFFICE_2013, hashcat_mode(info)
     return None, None
 
 
 def _standard_mode(info: EncryptionInfo) -> int | None:
     """Return 9400 when hashcat accepts the standard-encryption line, else ``None``."""
-    accepted = info.hash_size == _HASHCAT_VERIFIER_HASH_SIZE and info.salt_size == _HASHCAT_SALT_SIZE and info.key_bits in (_KEY_BITS_128, _KEY_BITS_256)
-    return _HASHCAT_MODE_STANDARD_2007 if accepted else None
+    return hashcat_mode(info)
 
 
 def _rc4_mode(params: _Rc4Params) -> int | None:
@@ -956,9 +950,10 @@ def _agile_hashes(info: EncryptionInfo) -> list[ExtractedHash]:
     """Emit the hash line of an agile descriptor, labelled from the descriptor itself."""
     scheme, mode = _agile_scheme(info)
     opt_line = unified_office_line(info)
-    if scheme is None:
-        # No $office$ line exists for this tuple; OFFICE_2013 is the agile family label.
-        return [ExtractedHash(HashScheme.OFFICE_2013, None, opt_line, GateType.OPEN, opt_value=opt_line)]
+    if scheme is None or mode is None:
+        # hashcat has no mode for these parameters, so only the self-describing line
+        # exists; OFFICE_2013 is the agile family label when the tuple has no own name.
+        return [ExtractedHash(scheme or HashScheme.OFFICE_2013, None, opt_line, GateType.OPEN, opt_value=opt_line)]
     return [ExtractedHash(scheme, mode, office_hash_line(info), GateType.OPEN, opt_value=opt_line)]
 
 
@@ -979,8 +974,9 @@ def _ace_hashes(crypto: _AceCrypto) -> list[ExtractedHash]:
     if crypto.scheme is _AceScheme.AGILE and crypto.info is not None:
         return _agile_hashes(crypto.info)
     if crypto.scheme is _AceScheme.STANDARD and crypto.info is not None:
-        line, opt_line = office_hash_line(crypto.info), unified_office_line(crypto.info)
-        return [ExtractedHash(HashScheme.OFFICE_2007, _standard_mode(crypto.info), line, GateType.OPEN, opt_value=opt_line)]
+        mode, opt_line = _standard_mode(crypto.info), unified_office_line(crypto.info)
+        line = office_hash_line(crypto.info) if mode is not None else opt_line
+        return [ExtractedHash(HashScheme.OFFICE_2007, mode, line, GateType.OPEN, opt_value=opt_line)]
     if crypto.scheme is _AceScheme.RC4_CRYPTOAPI and crypto.rc4 is not None:
         return _rc4_hashes(crypto.rc4)
     return []

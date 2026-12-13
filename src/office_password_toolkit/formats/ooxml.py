@@ -65,11 +65,9 @@ treated as a part with nothing in it.
 
 from __future__ import annotations
 
-import io
 import logging
 import lzma
 import posixpath
-import re
 import struct
 import xml.parsers.expat
 import zipfile
@@ -80,12 +78,11 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 from urllib.parse import unquote
 
-import olefile
 from typing_extensions import override
 
 from office_password_toolkit.crypto import protection, vba
-from office_password_toolkit.crypto.vba import unified_vba_line
 from office_password_toolkit.errors import UnreadableFileError
+from office_password_toolkit.formats import cfb
 from office_password_toolkit.formats.base import FormatHandler
 from office_password_toolkit.models import (
     ContainerKind,
@@ -217,18 +214,8 @@ _REL_KINDS: Final[dict[str, _Kind]] = {
     _REL_MICROSOFT + "vbaProject": _Kind.VBA,
 }
 
-# --- VBA PROJECT-stream constants ([MS-OVBA]) ---
-
-# The all-zero CLSID [MS-OVBA] Section 2.3.1.16 forces whenever DPB stores a
-# password hash; its byte-sum gives the fixed ProjKey 0xAC used for re-encoding.
-_ALL_ZERO_CLSID: Final = "{00000000-0000-0000-0000-000000000000}"
-# Any seed works for the Data Encryption wrapper; picking one whose ``seed & 6``
-# is zero yields zero filler bytes, i.e. the shortest possible encoding -- which
-# keeps the rewritten (unprotected) PROJECT stream as short as it can be, since it
-# has to fit back into the fixed-size CFB stream ([MS-OVBA] Section 2.4.3.2).
-_VBA_MIN_SEED: Final = 0xA9
-# The no-password DPB sentinel payload ([MS-OVBA] Section 2.3.1.16): Length 1, Data 0x00.
-_DPB_SENTINEL: Final = b"\x00"
+# --- VBA project storage ([MS-OVBA]) ---
+_VBA_PROJECT_STREAM: Final = "PROJECT"
 _VBA_PART_NAME: Final = "vbaproject.bin"
 
 # --- Friendly notes attached to gates/hashes ---
@@ -246,9 +233,6 @@ _NOTE_SIGNATURE: Final = "digital signature carries no password secret; run `opt
 _NOTE_UNPARSED_RECORD: Final = "BIFF12 protection record whose body does not match its documented layout: reported as a gate because its lock state cannot be read; no hash line"
 _NOTE_RANGE14: Final = "BIFF12 extended range-protection record (8192 or more ranges): detected, its verifier is not read; STRIP drops the record"
 _NOTE_RANGE_OPEN: Final = "editable range with no password (open to everyone, or to the users in its access list, while the sheet is protected)"
-_NOTE_VBA_HASH: Final = "VBA project locked; SHA-1 verifier -> hashcat -m 110 (or STRIP the DPB lock -- macro source is not encrypted)"
-_NOTE_VBA_OTHER: Final = "VBA project locked with a cleartext/obfuscated DPB (no crackable verifier); STRIP the DPB lock"
-_NOTE_VBA_UNDECODABLE: Final = "VBA project protection fields (CMG/DPB) do not decode -- an obfuscated or deliberately unviewable project; treated as locked; STRIP rewrites the fields"
 
 
 @dataclass(frozen=True)
@@ -1425,144 +1409,55 @@ def _scan_biff12(data: bytes, where: str) -> list[_Finding]:
 
 # --- VBA project lock ([MS-OVBA]) ---
 
-
-def _ini_value(text: str, key: str) -> str | None:
-    """Read a quoted ``KEY="value"`` line from the INI-style PROJECT stream, or ``None``."""
-    match = re.search(r"(?m)^" + re.escape(key) + r'\s*=\s*"([^"]*)"', text)
-    return str(match.group(1)) if match else None
+_STORAGE_ERRORS: Final = (OSError, ValueError, KeyError, IndexError, struct.error)
 
 
-def _decoded(value: str) -> bytes | None:
-    """Decode one Data Encryption field ([MS-OVBA] Section 2.4.3.3), or ``None`` when it is not a valid one."""
-    try:
-        return vba.decode_data_encryption(value)
-    except (ValueError, IndexError):
-        return None
-
-
-def _vba_locked(cmg: str | None, dpb: str | None) -> bool:
-    """Return whether the VBA project is protected.
-
-    An unprotected project has a ``CMG`` (ProjectProtectionState, [MS-OVBA]
-    Section 2.3.1.15) that decodes to all zero bits and a ``DPB`` (ProjectPassword,
-    Section 2.3.1.16) that decodes to the no-password sentinel. Each field is
-    judged on its own: the project is protected when either one says so, and also
-    when either one is present but does not decode -- that is how an obfuscated
-    or deliberately "unviewable" project looks, and it is certainly not open.
-    """
-    if cmg is not None:
-        state = _decoded(cmg)
-        if state is None or any(state):
-            return True
-    if dpb is not None:
-        password = _decoded(dpb)
-        if password is None or password != _DPB_SENTINEL:
-            return True
-    return False
-
-
-def _project_text(data: bytes, where: str) -> str:
-    """Return the PROJECT stream of a VBA project storage.
+def _vba_storage(data: bytes, where: str) -> tuple[cfb.CfbNode, bytes]:
+    """Load a VBA project part (a compound file) and return its tree and its ``PROJECT`` stream.
 
     Raises :class:`UnreadableFileError` when the part is not a compound file or
     has no PROJECT stream: whether such a project is locked cannot be told.
     """
     try:
-        ole = olefile.OleFileIO(io.BytesIO(data))
-    except (OSError, ValueError, IndexError, struct.error) as exc:
+        tree = cfb.load(data)
+    except _STORAGE_ERRORS as exc:
         msg = f"{where}: VBA project part is not a readable compound file ({exc})"
         raise UnreadableFileError(msg) from exc
-    try:
-        if not ole.exists("PROJECT"):
-            msg = f"{where}: VBA project storage has no PROJECT stream"
-            raise UnreadableFileError(msg)
-        return str(ole.openstream("PROJECT").read().decode("latin-1"))
-    except (OSError, ValueError, KeyError, IndexError, struct.error) as exc:
-        msg = f"{where}: the PROJECT stream of the VBA project cannot be read ({exc})"
-        raise UnreadableFileError(msg) from exc
-    finally:
-        ole.close()
+    project = tree.find([_VBA_PROJECT_STREAM])
+    if project is None or project.is_storage:
+        msg = f"{where}: VBA project storage has no PROJECT stream"
+        raise UnreadableFileError(msg)
+    return tree, project.data
 
 
-def _unprotected_project_lines() -> tuple[str, str, str]:
-    """Return minimal-length unprotected ``CMG``/``DPB``/``GC`` values ([MS-OVBA] Section 2.3.1.15-17)."""
-    proj_key = vba.project_key(_ALL_ZERO_CLSID)  # 0xAC, the hash-case ProjKey
-    cmg = vba.encode_data_encryption(b"\x00\x00\x00\x00", _VBA_MIN_SEED, proj_key)  # no protection bits set
-    dpb = vba.encode_data_encryption(_DPB_SENTINEL, _VBA_MIN_SEED, proj_key)  # no-password sentinel
-    gc = vba.encode_data_encryption(b"\xff", _VBA_MIN_SEED, proj_key)  # project visible
-    return cmg, dpb, gc
-
-
-def _cleared_project_stream(original: bytes) -> bytes | None:
-    """Return a PROJECT stream with its protection triple set to the unprotected state, at the original length.
-
-    The stream is rewritten inside a compound file whose streams cannot change
-    size, so the result is padded back with trailing spaces (whitespace the INI
-    reader ignores). Returns ``None`` when the cleared text would be longer than
-    the stream, or when the fields are written in a form the rewrite cannot find
-    and the project would still be locked.
-    """
-    text = original.decode("latin-1")
-    cmg, dpb, gc = _unprotected_project_lines()
-    replacement = {"CMG": cmg, "DPB": dpb, "GC": gc}
-
-    def _substitute(match: re.Match[str]) -> str:
-        """Replace one protection line with its cleared value."""
-        key = match.group(1)
-        return f'{key}="{replacement[key]}"'
-
-    rewritten = re.sub(r'(?m)^(CMG|DPB|GC)\s*=\s*"[^"]*"', _substitute, text)
-    if len(rewritten) > len(text) or _vba_locked(_ini_value(rewritten, "CMG"), _ini_value(rewritten, "DPB")):
-        return None
-    return rewritten.encode("latin-1") + b" " * (len(text) - len(rewritten))
-
-
-def _rewrite_vba_project(data: bytes) -> bytes | None:
-    """Return the VBA project storage with its lock cleared, or ``None`` when that cannot be done in place."""
-    buffer = io.BytesIO(data)
-    try:
-        ole = olefile.OleFileIO(buffer, write_mode=True)
-    except (OSError, ValueError, IndexError, struct.error):
-        return None
-    try:
-        cleared = _cleared_project_stream(ole.openstream("PROJECT").read())
-        if cleared is None:
-            return None
-        ole.write_stream("PROJECT", cleared)
-        return buffer.getvalue()
-    except (OSError, ValueError, KeyError, IndexError, struct.error):
-        return None
-    finally:
-        ole.close()
-
-
-def _vba_finding(cmg: str | None, dpb: str | None, where: str) -> _Finding:
-    """Describe a locked VBA project: its hashcat 110 line when ``DPB`` holds a password hash, else why not."""
-    line: str | None = None
-    opt: str | None = None
-    if dpb is not None and _decoded(dpb) is not None:
-        line = vba.extract_vba_hash(dpb)
-        opt = unified_vba_line(dpb)
+def _vba_finding(lock: vba.ProjectProtection, where: str) -> _Finding:
+    """Describe a locked VBA project: its hashcat 110 line when a password hash is stored, else what the lock is."""
+    state = lock.describe()
+    line = lock.hash_line()
     if line is not None:
-        return _Finding(GateType.VBA_PROJECT, RecoveryClass.STRIP, where, HashScheme.VBA_SHA1, _MODE_VBA, line, _NOTE_VBA_HASH, opt)
-    undecodable = any(value is not None and _decoded(value) is None for value in (cmg, dpb))
-    return _Finding(GateType.VBA_PROJECT, RecoveryClass.STRIP, where, note=_NOTE_VBA_UNDECODABLE if undecodable else _NOTE_VBA_OTHER)
+        note = f"{state} -- macro source is not encrypted: strip the lock, or crack the SHA-1 verifier (hashcat -m 110) for the literal password"
+        return _Finding(GateType.VBA_PROJECT, RecoveryClass.STRIP, where, HashScheme.VBA_SHA1, _MODE_VBA, line, note, lock.unified_line())
+    password = lock.plaintext_password()
+    if password is not None:
+        return _Finding(GateType.VBA_PROJECT, RecoveryClass.READ, where, note=f"project password (stored in clear): {password!r} -- read it, or strip the lock ({state})")
+    return _Finding(GateType.VBA_PROJECT, RecoveryClass.STRIP, where, note=f"{state} -- no password is stored: strip the lock")
 
 
 def _analyze_vba(data: bytes, where: str) -> _PartResult:
-    """Read the macro project lock and plan the rewrite that clears it."""
-    text = _project_text(data, where)
-    cmg = _ini_value(text, "CMG")
-    dpb = _ini_value(text, "DPB")
+    """Read the macro project lock and plan the rewrite that clears it.
+
+    Lock detection and removal are :mod:`office_password_toolkit.crypto.vba`'s,
+    the same code the binary formats use. The cleared PROJECT stream is shorter
+    than the locked one, so the project storage is rebuilt, not patched in place.
+    """
+    tree, stream = _vba_storage(data, where)
     result = _PartResult()
-    if not _vba_locked(cmg, dpb):
-        return result
-    result.findings.append(_vba_finding(cmg, dpb, where))
-    cleared = _rewrite_vba_project(data)
+    cleared = vba.clear_project_protection(stream)  # None when the project is not locked
     if cleared is None:
-        result.blockers.append(f"{where}: the VBA project lock (its PROJECT stream cannot be rewritten in place with cleared CMG/DPB/GC fields)")
-    else:
-        result.edits.append(_Edit(0, len(data), cleared))
+        return result
+    result.findings.append(_vba_finding(vba.read_project_protection(stream), where))
+    tree.put_stream([_VBA_PROJECT_STREAM], cleared)
+    result.edits.append(_Edit(0, len(data), cfb.serialize(tree)))
     return result
 
 

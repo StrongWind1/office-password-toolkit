@@ -316,7 +316,7 @@ def test_vba_bypass_clears_lock(handler: OoxmlHandler, tmp_path: Path) -> None:
     ole = olefile.OleFileIO(io.BytesIO(blob))
     text = ole.openstream("PROJECT").read().decode("latin-1")
     ole.close()
-    assert ooxml._vba_locked(ooxml._ini_value(text, "CMG"), ooxml._ini_value(text, "DPB")) is False
+    assert not vba.read_project_protection(text.encode("latin-1")).locked
 
 
 # --- .xlsb BIFF12 record walk ([MS-XLSB] Section 2.1.4) ---

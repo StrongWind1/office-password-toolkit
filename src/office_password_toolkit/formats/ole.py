@@ -2158,16 +2158,20 @@ def _irm_gate(protected: list[str]) -> Gate:
 def _modern_scheme(info: ecma376.EncryptionInfo) -> tuple[HashScheme | None, int | None]:
     """Map a parsed EncryptionInfo to its ``(HashScheme, hashcat_mode)``.
 
-    Returns ``(None, None)`` for agile tuples with no hashcat mode (a documented
-    GAP -- real encryption, but no single mode ingests it).
+    The scheme names the family. Whether a hashcat mode exists for the exact
+    parameters (key size, spin count, salt size, chaining mode) is decided in one
+    place, :func:`ecma376.hashcat_mode`; the mode is ``None`` when hashcat has no
+    mode that loads the descriptor. An agile tuple outside both named families
+    has neither.
     """
+    mode = ecma376.hashcat_mode(info)
     if info.kind is ecma376.EncryptionKind.STANDARD:
-        return HashScheme.OFFICE_2007, 9400
+        return HashScheme.OFFICE_2007, mode
     algo = info.hash_algorithm.upper().replace("-", "")
     if algo == "SHA1" and info.key_bits == _KEY_BITS_128:
-        return HashScheme.OFFICE_2010, 9500
+        return HashScheme.OFFICE_2010, mode
     if algo == "SHA512" and info.key_bits == _KEY_BITS_256:
-        return HashScheme.OFFICE_2013, 9600
+        return HashScheme.OFFICE_2013, mode
     return None, None
 
 
@@ -2903,8 +2907,12 @@ class OleHandler(FormatHandler):
             return None
 
     def _modern_gates(self, ole: olefile.OleFileIO) -> list[Gate]:
-        """Build the Open (and IRM) gate for a modern encrypted package."""
-        info = self._modern_info(ole)
+        """Build the Open gate for a modern encrypted package."""
+        try:
+            info = self._modern_info(ole)
+        except ecma376.UnsupportedEncryptionError as exc:
+            # A valid descriptor with no password key encryptor: encrypted, and not with a password.
+            return [Gate(gate=GateType.OPEN, recovery=RecoveryClass.NONE, where=_ENCRYPTION_INFO, note=str(exc))]
         if info is None:
             return self._modern_gate_fallback(ole)
         scheme, mode = _modern_scheme(info)
@@ -2912,20 +2920,41 @@ class OleHandler(FormatHandler):
         if opens_with_default is not None:
             return [Gate(gate=GateType.OPEN, recovery=RecoveryClass.DEFAULT, scheme=scheme, hashcat_mode=mode, where=_ENCRYPTION_INFO, note=f"opens with the default password {opens_with_default!r}")]
         recovery = RecoveryClass.CRACK
-        note = "" if mode is not None else "agile tuple has no hashcat mode -- GAP"
+        note = "" if mode is not None else "no hashcat mode loads these encryption parameters; only the self-describing hash line exists"
         return [Gate(gate=GateType.OPEN, recovery=recovery, scheme=scheme, hashcat_mode=mode, where=_ENCRYPTION_INFO, note=note)]
 
-    def _modern_gate_fallback(self, ole: olefile.OleFileIO) -> list[Gate]:
-        """Gate for the CryptoAPI-RC4 wrapper / IRM cases parse_encryption_info rejects."""
+    def _wrapped_rc4(self, ole: olefile.OleFileIO) -> _Rc4Open | None:
+        """Read an EncryptionInfo stream that is not ECMA-376 password encryption.
+
+        Returns the RC4 CryptoAPI parameters, or ``None`` for extensible encryption
+        ([MS-OFFCRYPTO] Section 2.3.4.6), where a third-party provider module holds
+        the key and there is no password verifier to read.
+
+        Raises:
+            UnreadableFileError: The stream cannot be read or is none of the
+                defined forms. The package is encrypted either way, so it must
+                never be reported as unprotected.
+
+        """
         blob = _read_stream(ole, _ENCRYPTION_INFO)
         if blob is None or len(blob) < _ENC_VERSION_LEN:
-            return []
-        v_minor = struct.unpack_from("<H", blob, 2)[0]
+            msg = f"the {_ENCRYPTION_INFO} stream cannot be read, so the encryption of this package cannot be identified"
+            raise UnreadableFileError(msg)
+        v_major, v_minor = struct.unpack_from("<HH", blob, 0)
         if v_minor == _VERSION_MINOR_EXTENSIBLE:
-            return [Gate(gate=GateType.IRM, recovery=RecoveryClass.NONE, where=_ENCRYPTION_INFO, note="extensible/IRM -- content key is off-file, not recoverable")]
+            return None
         open_info = _rc4_open_from_cryptoapi(blob, b"")
         if open_info is None:
-            return []
+            msg = f"the {_ENCRYPTION_INFO} stream (version {v_major}.{v_minor}) is not a recognised encryption descriptor; the package is encrypted but its parameters cannot be read"
+            raise UnreadableFileError(msg)
+        return open_info
+
+    def _modern_gate_fallback(self, ole: olefile.OleFileIO) -> list[Gate]:
+        """Gate for the RC4 CryptoAPI and extensible-encryption cases parse_encryption_info rejects."""
+        open_info = self._wrapped_rc4(ole)
+        if open_info is None:
+            note = "extensible encryption: the package key comes from a third-party encryption provider, not from a password this tool can test"
+            return [Gate(gate=GateType.OPEN, recovery=RecoveryClass.NONE, where=_ENCRYPTION_INFO, note=note)]
         return [Gate(gate=GateType.OPEN, recovery=RecoveryClass.CRACK, scheme=open_info.hash_scheme, hashcat_mode=open_info.hashcat_mode, where=_ENCRYPTION_INFO, note="CryptoAPI-RC4 inside a modern wrapper")]
 
     def _modern_default(self, info: ecma376.EncryptionInfo) -> str | None:
@@ -2948,25 +2977,23 @@ class OleHandler(FormatHandler):
 
     def _modern_hashes(self, ole: olefile.OleFileIO) -> list[ExtractedHash]:
         """Emit the ``$office$`` (or CryptoAPI ``$oldoffice$``) line for the wrapper."""
-        info = self._modern_info(ole)
+        try:
+            info = self._modern_info(ole)
+        except ecma376.UnsupportedEncryptionError:
+            return []  # no password wraps the package key, so there is no password hash
         if info is None:
             return self._modern_hash_fallback(ole)
         scheme, mode = _modern_scheme(info)
         opt_line = ecma376.unified_office_line(info)
-        if scheme is None:
-            return [ExtractedHash(scheme=HashScheme.OFFICE_2013, hashcat_mode=None, value=opt_line, gate=GateType.OPEN, opt_value=opt_line)]
-        try:
-            line = ecma376.office_hash_line(info)
-        except ValueError:
-            return []
-        return [ExtractedHash(scheme=scheme, hashcat_mode=mode, value=line, gate=GateType.OPEN, opt_value=opt_line)]
+        if scheme is None or mode is None:
+            # No hashcat mode loads this descriptor, so only the self-describing line exists;
+            # OFFICE_2013 is the agile family label for a tuple with no name of its own.
+            return [ExtractedHash(scheme=scheme or HashScheme.OFFICE_2013, hashcat_mode=None, value=opt_line, gate=GateType.OPEN, opt_value=opt_line)]
+        return [ExtractedHash(scheme=scheme, hashcat_mode=mode, value=ecma376.office_hash_line(info), gate=GateType.OPEN, opt_value=opt_line)]
 
     def _modern_hash_fallback(self, ole: olefile.OleFileIO) -> list[ExtractedHash]:
-        """Emit a CryptoAPI-RC4 ``$oldoffice$`` line for the rare wrapped-RC4 case."""
-        blob = _read_stream(ole, _ENCRYPTION_INFO)
-        if blob is None:
-            return []
-        open_info = _rc4_open_from_cryptoapi(blob, b"")
+        """Emit a CryptoAPI-RC4 ``$oldoffice$`` line for the rare wrapped-RC4 case (none for extensible encryption)."""
+        open_info = self._wrapped_rc4(ole)
         if open_info is None:
             return []
         opt_line = rc4legacy.unified_rc4_office_line(open_info.scheme, open_info.salt, open_info.key_bits, open_info.enc_verifier, open_info.enc_verifier_hash)
@@ -2977,17 +3004,17 @@ class OleHandler(FormatHandler):
         logger.debug("decrypt modern: parsing EncryptionInfo")
         info = self._modern_info(ole)
         if info is None:
-            msg = "EncryptionInfo is CryptoAPI-RC4 or IRM -- not decryptable by the modern path"
-            raise ValueError(msg)
+            msg = "the package uses RC4 CryptoAPI or extensible encryption, not ECMA-376 password encryption; decrypting it is not supported"
+            raise NotImplementedError(msg)
         package = _read_stream(ole, _ENCRYPTED_PACKAGE)
         if package is None:
-            msg = "modern wrapper has no EncryptedPackage stream"
-            raise ValueError(msg)
+            msg = f"the package has an {_ENCRYPTION_INFO} stream but no readable {_ENCRYPTED_PACKAGE} stream"
+            raise UnreadableFileError(msg)
         logger.debug("decrypt modern: EncryptedPackage is %d bytes", len(package))
         for candidate in _default_candidates(None, password):
             try:
                 plaintext = ecma376.decrypt_package(info, candidate, package)
-            except ValueError:
+            except WrongPasswordError:
                 continue
             logger.debug("decrypt modern: password accepted, writing %d bytes to %s", len(plaintext), out)
             out.write_bytes(plaintext)

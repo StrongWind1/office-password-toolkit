@@ -20,6 +20,7 @@ import hmac
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -32,13 +33,13 @@ import pytest
 from cryptography.hazmat.decrepit.ciphers.modes import CFB8
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from office_password_toolkit.crypto import ecma376, protection
+from office_password_toolkit.crypto import ecma376, protection, vba
 from office_password_toolkit.crypto.xor import password_verifier_method1
 from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
-from office_password_toolkit.formats import ooxml
+from office_password_toolkit.formats import cfb, ooxml
 from office_password_toolkit.formats.ole import OleHandler
 from office_password_toolkit.formats.ooxml import OoxmlHandler
-from office_password_toolkit.models import GateType, RecoveryClass
+from office_password_toolkit.models import GateType, HashScheme, RecoveryClass
 
 CORPUS = Path(__file__).parent / "corpus"
 PROTECTED = CORPUS / "protected"
@@ -790,37 +791,75 @@ def _project_stream(path: Path) -> tuple[bytes, bytes]:
         return blob, ole.openstream("PROJECT").read()
 
 
+def _with_project(text: str, **values: str) -> bytes:
+    """Replace the quoted value of the named PROJECT properties (``CMG`` / ``DPB`` / ``GC``)."""
+    for key, value in values.items():
+        text, count = re.subn(rf'(?m)^{key}="[^"]*"', f'{key}="{value}"', text)
+        assert count == 1
+    return text.encode("latin-1")
+
+
 def test_vba_lock_is_judged_per_field() -> None:
+    """The OOXML handler reads the lock with the same code as the binary formats; each field counts on its own."""
     _, project = _project_stream(_VBA_LOCKED)
     text = project.decode("latin-1")
-    cmg, dpb = ooxml._ini_value(text, "CMG"), ooxml._ini_value(text, "DPB")
-    assert ooxml._vba_locked(cmg, dpb) is True
-    assert ooxml._vba_locked("", dpb) is True  # CMG does not decode; DPB still holds the password hash
-    assert ooxml._vba_locked(None, dpb) is True
-    assert ooxml._vba_locked("not-hex", None) is True  # undecodable state is not "open"
-    open_cmg, open_dpb, _ = ooxml._unprotected_project_lines()
-    assert ooxml._vba_locked(open_cmg, open_dpb) is False
-    assert ooxml._vba_locked(None, None) is False
+    assert vba.read_project_protection(project).locked
+    assert vba.read_project_protection(_with_project(text, CMG="")).locked  # CMG does not decode; DPB still holds the hash
+    assert vba.read_project_protection(_with_project(text, CMG="not-hex")).locked  # undecodable state is not "open"
+    cleared = vba.clear_project_protection(project)
+    assert cleared is not None
+    assert not vba.read_project_protection(cleared).locked
 
 
 def test_vba_project_with_undecodable_cmg_keeps_its_gate_and_hash(tmp_path: Path) -> None:
     blob, project = _project_stream(_VBA_LOCKED)
     expected = [h.value for h in HANDLER.extract(_VBA_LOCKED) if h.gate is GateType.VBA_PROJECT]
     assert len(expected) == 1
-    text = project.decode("latin-1")
-    cmg = ooxml._ini_value(text, "CMG")
-    damaged = text.replace(f'CMG="{cmg}"', 'CMG=""').encode("latin-1")
-    damaged += b" " * (len(project) - len(damaged))  # the stream keeps its size inside the compound file
-    buffer = io.BytesIO(blob)
-    ole = olefile.OleFileIO(buffer, write_mode=True)
-    ole.write_stream("PROJECT", damaged)
-    ole.close()
-    path = _repack(_VBA_LOCKED, tmp_path / "damaged.xlsm", {"xl/vbaProject.bin": buffer.getvalue()})
+    tree = cfb.load(blob)
+    tree.put_stream(["PROJECT"], _with_project(project.decode("latin-1"), CMG=""))
+    path = _repack(_VBA_LOCKED, tmp_path / "damaged.xlsm", {"xl/vbaProject.bin": cfb.serialize(tree)})
 
     gates = _gates(path, GateType.VBA_PROJECT)
     assert [g.hashcat_mode for g in gates] == [110]
+    assert "CMG value does not decode" in gates[0].note
     assert [h.value for h in HANDLER.extract(path) if h.gate is GateType.VBA_PROJECT] == expected
     out = tmp_path / "cleared.xlsm"
+    assert HANDLER.bypass(path, out) >= 1
+    assert _gates(out, GateType.VBA_PROJECT) == []
+
+
+def test_cleared_vba_project_keeps_every_other_stream(tmp_path: Path) -> None:
+    """Clearing the lock rebuilds the project storage; the macro code and every other stream must survive."""
+    out = tmp_path / "cleared.xlsm"
+    assert HANDLER.bypass(_VBA_LOCKED, out) >= 1
+    with zipfile.ZipFile(_VBA_LOCKED) as before, zipfile.ZipFile(out) as after:
+        assert after.testzip() is None
+        old, new = before.read("xl/vbaProject.bin"), after.read("xl/vbaProject.bin")
+    with olefile.OleFileIO(io.BytesIO(old)) as source, olefile.OleFileIO(io.BytesIO(new)) as rebuilt:
+        assert sorted(rebuilt.listdir(storages=True)) == sorted(source.listdir(storages=True))
+        for entry in source.listdir():
+            if entry != ["PROJECT"]:
+                assert rebuilt.openstream(entry).read() == source.openstream(entry).read()
+        project = rebuilt.openstream("PROJECT").read()
+    assert not vba.read_project_protection(project).locked
+    kept = [line for line in project.splitlines() if not line.startswith((b"CMG=", b"DPB=", b"GC="))]
+    original = [line for line in _project_stream(_VBA_LOCKED)[1].splitlines() if not line.startswith((b"CMG=", b"DPB=", b"GC="))]
+    assert kept == original
+
+
+def test_vba_password_stored_in_clear_is_read_out_and_stripped(tmp_path: Path) -> None:
+    """Office 97 wrote the password itself where later versions write its hash."""
+    blob, project = _project_stream(_VBA_LOCKED)
+    key = vba.project_key(re.search(r'(?m)^ID="([^"]*)"', project.decode("latin-1")).group(1))
+    clear = vba.encode_data_encryption(b"Secret97\x00", 0xA9, key)
+    tree = cfb.load(blob)
+    tree.put_stream(["PROJECT"], _with_project(project.decode("latin-1"), DPB=clear))
+    path = _repack(_VBA_LOCKED, tmp_path / "clear.xlsm", {"xl/vbaProject.bin": cfb.serialize(tree)})
+    (gate,) = _gates(path, GateType.VBA_PROJECT)
+    assert (gate.recovery, gate.hashcat_mode) == (RecoveryClass.READ, None)
+    assert "'Secret97'" in gate.note
+    assert [h for h in HANDLER.extract(path) if h.gate is GateType.VBA_PROJECT] == []
+    out = tmp_path / "out.xlsm"
     assert HANDLER.bypass(path, out) >= 1
     assert _gates(out, GateType.VBA_PROJECT) == []
 
@@ -898,6 +937,88 @@ def test_single_quoted_agile_descriptor_reads_like_the_original(tmp_path: Path) 
     out = tmp_path / "plain.docx"
     handler.decrypt(copy, out, _password(_AGILE_SAMPLE))
     assert zipfile.is_zipfile(out)
+
+
+# --- the encrypted-package paths of the compound-file handler ------------------------------------
+
+
+def _with_encryption_info(source: Path, out: Path, blob: bytes) -> Path:
+    """Write a copy of an encrypted package with its EncryptionInfo stream replaced (any size)."""
+    tree = cfb.load(source)
+    tree.put_stream(["EncryptionInfo"], blob)
+    out.write_bytes(cfb.serialize(tree))
+    return out
+
+
+def test_agile_descriptor_hashcat_cannot_load_gets_no_mode_and_still_decrypts(tmp_path: Path) -> None:
+    """Spin count 200000 is legal and Office-written, but hashcat 9600 takes only 100000."""
+    source = ENCRYPTED / "docx-open-agile-sha512-aes128-cbc-s200000-salt16-props-off-2016.docx"
+    info = ecma376.parse_encryption_info(_encryption_info(source))
+    assert (info.hash_algorithm, info.key_bits, info.spin_count) == ("SHA512", 256, 200000)
+    handler = OleHandler()
+    (gate,) = handler.gates(source)
+    assert (gate.gate, gate.recovery, gate.scheme, gate.hashcat_mode) == (GateType.OPEN, RecoveryClass.CRACK, HashScheme.OFFICE_2013, None)
+    assert "no hashcat mode" in gate.note
+    (extracted,) = handler.extract(source)
+    assert extracted.hashcat_mode is None
+    assert extracted.value.startswith("$office-open$")
+    assert not extracted.value.startswith("$office$*2013")
+    out = tmp_path / "plain.docx"
+    handler.decrypt(source, out, _password(source))
+    assert zipfile.is_zipfile(out)
+
+
+def test_certificate_only_package_is_encrypted_without_a_password(tmp_path: Path) -> None:
+    """A descriptor with no password key encryptor is encrypted, not unprotected and not crackable."""
+    encryption = "http://schemas.microsoft.com/office/2006/encryption"
+    certificate = "http://schemas.microsoft.com/office/2006/keyEncryptor/certificate"
+    common = 'saltSize="16" blockSize="16" keyBits="256" hashSize="64" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA512"'
+    xml = f'<encryption xmlns="{encryption}" xmlns:c="{certificate}"><keyData {common} saltValue="AAAAAAAAAAAAAAAAAAAAAA=="/><keyEncryptors><keyEncryptor uri="{certificate}"><c:encryptedKey encryptedKeyValue="AAAA"/></keyEncryptor></keyEncryptors></encryption>'
+    path = _with_encryption_info(_AGILE_SAMPLE, tmp_path / "certificate.docx", _encryption_info(_AGILE_SAMPLE)[:8] + xml.encode())
+    handler = OleHandler()
+    assert handler.is_encrypted(path)
+    (gate,) = handler.gates(path)
+    assert (gate.gate, gate.recovery, gate.hashcat_mode) == (GateType.OPEN, RecoveryClass.NONE, None)
+    assert "no password key encryptor" in gate.note
+    assert handler.extract(path) == []
+    with pytest.raises(ecma376.UnsupportedEncryptionError):
+        handler.decrypt(path, tmp_path / "out.docx", _password(_AGILE_SAMPLE))
+    assert not (tmp_path / "out.docx").exists()
+
+
+def test_extensible_encryption_is_an_open_gate_no_password_recovers(tmp_path: Path) -> None:
+    """Version x.3 is extensible encryption: a provider module holds the key. It is not rights management."""
+    blob = bytearray(_encryption_info(_AGILE_SAMPLE))
+    struct.pack_into("<HH", blob, 0, 4, 3)
+    path = _with_encryption_info(_AGILE_SAMPLE, tmp_path / "extensible.docx", bytes(blob))
+    handler = OleHandler()
+    (gate,) = handler.gates(path)
+    assert (gate.gate, gate.recovery) == (GateType.OPEN, RecoveryClass.NONE)
+    assert "extensible encryption" in gate.note
+    assert handler.extract(path) == []
+    with pytest.raises(NotImplementedError, match="extensible encryption"):
+        handler.decrypt(path, tmp_path / "out.docx", "anything")
+
+
+@pytest.mark.parametrize("blob", [struct.pack("<HHI", 9, 9, 0) + bytes(64), b"\x04\x00"], ids=["unknown-version", "two-bytes"])
+def test_unrecognised_encryption_info_is_unreadable_not_unprotected(tmp_path: Path, blob: bytes) -> None:
+    """The package is encrypted whatever the descriptor says, so "no gates" would be a wrong answer."""
+    path = _with_encryption_info(_AGILE_SAMPLE, tmp_path / "unknown.docx", blob)
+    handler = OleHandler()
+    assert handler.is_encrypted(path)
+    with pytest.raises(UnreadableFileError):
+        handler.gates(path)
+    with pytest.raises(UnreadableFileError):
+        handler.extract(path)
+
+
+def test_package_without_its_encrypted_stream_is_unreadable(tmp_path: Path) -> None:
+    tree = cfb.load(_AGILE_SAMPLE)
+    assert tree.remove(["EncryptedPackage"])
+    path = tmp_path / "no-package.docx"
+    path.write_bytes(cfb.serialize(tree))
+    with pytest.raises(UnreadableFileError, match="EncryptedPackage"):
+        OleHandler().decrypt(path, tmp_path / "out.docx", _password(_AGILE_SAMPLE))
 
 
 def test_agile_descriptor_tolerates_bytes_after_the_root_element() -> None:
