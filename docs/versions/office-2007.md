@@ -39,24 +39,24 @@ Office 2007 introduced a single, fixed encryption shape — there is no CSP dial
 
 ## Protection gates
 
-Office 2007 introduced the ISO write-protection verifier ([MS-OFFCRYPTO] Section 2.4.2.4) for sheet/workbook/document protection in OOXML files. It also carries the legacy Word 2007 `crypt*` dialect for document protection.
+Excel 2007 stores the same 16-bit legacy verifier as `.xls` ([MS-OFFCRYPTO] Section 2.3.7.1) in the `password` / `workbookPassword` / `revisionsPassword` / `reservationPassword` attributes, and in the `BrtSheetProtection` / `BrtBookProtection` / `BrtRangeProtection` / `BrtFileSharing` records of an `.xlsb`. Word and PowerPoint 2007 store a salted, iterated SHA-1 hash in the CryptoAPI attribute spelling (`cryptAlgorithmSid`). The `algorithmName` / `hashValue` spelling of the ISO write-protection verifier ([MS-OFFCRYPTO] Section 2.4.2.4) is written only when the `UseIsoPasswordVerifier` policy is set.
 
 | Gate | Where | Recovery | Verifier | Note |
 |---|---|---|---|---|
-| Sheet protection | `xl/worksheets/sheetN.xml` `<sheetProtection>` | `STRIP` | ISO SHA-1 (default) | hashcat 25300 rejects SHA-1 |
-| Workbook protection | `xl/workbook.xml` `<workbookProtection>` | `STRIP` | ISO SHA-1 | |
-| Shared revisions | `xl/workbook.xml` `<workbookProtection revisions*>` | `STRIP` | ISO SHA-1 | |
-| Write-reservation (modify) | `xl/workbook.xml` `<fileSharing>` | `STRIP` | ISO SHA-1 | |
-| Allow-edit-ranges | `xl/worksheets/sheetN.xml` `<protectedRange>` | `STRIP` | ISO SHA-1 | |
-| Restrict editing | `word/settings.xml` `<w:documentProtection>` | `STRIP` | Word 2007 crypt* dialect | Legacy KDF, no hashcat mode |
-| Modify (Word) | `word/settings.xml` `<w:writeProtection>` | `STRIP` | Word 2007 crypt* or ISO | |
-| Modify (PowerPoint) | `ppt/presentation.xml` `<p:modifyVerifier>` | `STRIP` | ISO SHA-1 | |
+| Sheet protection | `xl/worksheets/sheetN.xml` `<sheetProtection password=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier (default) | any colliding password unlocks it |
+| Workbook protection | `xl/workbook.xml` `<workbookProtection workbookPassword=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier | a non-zero verifier also makes Excel 2007 encrypt the file under its default password |
+| Shared revisions | `xl/workbook.xml` `<workbookProtection revisionsPassword=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier | |
+| Write-reservation (modify) | `xl/workbook.xml` `<fileSharing reservationPassword=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier | |
+| Allow-edit-ranges | `xl/worksheets/sheetN.xml` `<protectedRange password=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier | |
+| Restrict editing | `word/settings.xml` `<w:documentProtection>` | `STRIP` | salted SHA-1 over Word's legacy 32-bit key (kdf `crypt`), `crypt*` spelling | no hashcat mode |
+| Modify (Word) | `word/settings.xml` `<w:writeProtection>` | `STRIP` | plain ISO hash of the password (kdf `iso`), SHA-1, `crypt*` spelling | no hashcat mode (25300 needs SHA-512) |
+| Modify (PowerPoint) | `ppt/presentation.xml` `<p:modifyVerifier>` | `STRIP` | plain ISO hash of the password, SHA-1, `cryptAlgorithmSid` spelling | no hashcat mode |
 | VBA project lock | `vbaProject.bin` `PROJECT` stream `DPB` | `STRIP` / `CRACK` | SHA-1 or cleartext | hashcat 110 |
 | Digital signature | `_xmlsignatures/` parts | `NONE` | public-key | Not password-recoverable |
 
 ### The SHA-1 protection gap
 
-Office 2007's default ISO protection verifier uses **SHA-1** (`algorithmName` defaults to SHA-1 when unset, per [MS-OFFCRYPTO] Section 2.4.2.4 note `<27>`). hashcat mode 25300 only accepts SHA-512, so the most common Office 2007 protection hash has **no hashcat mode**. The toolkit extracts it as a `$protect$*sha1*iso*...` line (`--format opt`) or a `$office$protect$` generalized line (`--format hashcat`).
+Wherever Office 2007 writes a salted protection hash (Word, PowerPoint, and Excel under the `UseIsoPasswordVerifier` policy) the hash is **SHA-1**. hashcat mode 25300 only accepts SHA-512 with spinCount 100000, so these hashes have **no hashcat mode**; the toolkit extracts them as a `$office-protect$*sha1*<kdf>*...` line. Excel 2007's default 16-bit verifier needs no cracking at all: `opt info` reports the gate as collidable and its note names a password that satisfies the verifier.
 
 Since the document body is plaintext (protection does not encrypt), `opt advanced bypass` strips the protection instantly — cracking the password is only needed when the literal password string is the objective.
 
@@ -65,7 +65,7 @@ Since the document body is plaintext (protection does not encrypt), `opt advance
 | Gate | Recovery | hashcat mode | Toolkit command |
 |---|---|---|---|
 | Open (Standard AES-128) | `CRACK` | 9400 | `opt advanced extract` / `opt advanced decrypt` |
-| Sheet / Workbook / Modify / Range / Revisions (ISO SHA-1) | `STRIP` | — (25300 rejects SHA-1) | `opt advanced bypass` / `opt advanced extract --format opt` |
+| Sheet / Workbook / Modify / Range / Revisions (Excel, 16-bit legacy verifier) | `COLLIDE` / `STRIP` | — | `opt advanced bypass` |
 | Restrict editing (Word 2007 crypt*) | `STRIP` | — | `opt advanced bypass` |
 | VBA project lock | `STRIP` | 110 | `opt advanced bypass` / `opt advanced extract` |
 | Digital signature | `NONE` | — | `opt advanced bypass --remove-signatures` |

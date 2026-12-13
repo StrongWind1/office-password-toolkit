@@ -5,8 +5,8 @@
 ## Overview
 
 - Three-stage KDF combining the pre-OOXML 32-bit legacy hash with a salted, iterated cryptographic digest; effective entropy is capped at 2^32 regardless of password strength
-- Protects editing restrictions (`Restrict Editing` / `Protect Document`) and write-reservation gates in `.docx` OOXML containers; stored in `word/settings.xml` on `<w:documentProtection>` and `<w:writeProtection>`
-- Three critical differences from the ISO variant: (1) a legacy 32-bit pre-stage compresses the password before hashing, (2) the salt is **appended** not prepended in the initial hash, (3) the password enters as single-byte ASCII (max 15 chars) not UTF-16LE
+- Protects the editing-restriction gate (`Restrict Editing` / `Protect Document`) in `.docx` OOXML containers; stored in `word/settings.xml` on `<w:documentProtection>`. `<w:writeProtection>` can carry the same `crypt*` attribute spelling but does not use this KDF: real Word files store the plain ISO hash of the modify password there (see [iso-protection-hash.md](./iso-protection-hash.md))
+- Two critical differences from the ISO variant: (1) a legacy 32-bit pre-stage compresses the password before hashing, (2) the password enters as single-byte ASCII (max 15 chars) not UTF-16LE. The salt is **prepended** in the initial hash exactly as in the ISO variant; [MS-OE376] says appended, but real Word 2007-2016 files verify only with it prepended
 - Default output of Word 2007; also used by later Word versions unless `UseIsoPasswordVerifier` registry key is set to 1
 - Used by: [Word](../../formats/word.md) (`.docx` editing restrictions and write protection)
 - Spec: [MS-OE376] SS2.1.410; [MS-OFFCRYPTO] SS2.3.7.1, SS2.3.7.2, SS2.3.7.4
@@ -18,7 +18,7 @@ flowchart LR
   A["🔑 Password\n(ASCII, 1-15 bytes)"] --> B["Stage 1\nCreatePasswordVerifier_Method2\nXorKey(16) ‖ Verifier(16)\n→ 32-bit DWORD"]
   B --> C["Stage 2\nReverse byte order\n→ uppercase hex\n8 ASCII chars"]
   C --> D["UTF-16LE encode\n→ X (16 bytes)"]
-  D --> E["H₀ = H(X ‖ salt)\n⚠️ salt APPENDED"]
+  D --> E["H₀ = H(salt ‖ X)\nsalt PREPENDED"]
   E --> F["Spin Loop\ncryptSpinCount iterations\nHₙ = H(Hₙ₋₁ ‖ LE32(n))"]
   F --> G["📋 Hfinal\n(base64 → w:hash)"]
 ```
@@ -27,7 +27,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-  A["Candidate password\n(ASCII, 1-15 bytes)"] --> B["3-stage KDF\nlegacy → hex → UTF-16LE\nH(X ‖ salt) → spin"]
+  A["Candidate password\n(ASCII, 1-15 bytes)"] --> B["3-stage KDF\nlegacy → hex → UTF-16LE\nH(salt ‖ X) → spin"]
   B --> C["computedHash"]
   D["Stored w:hash\n(base64-decoded)"] --> E{"computedHash\n==\nstoredHash?"}
   C --> E
@@ -109,10 +109,10 @@ def crypt_protection_verify(
 
 - The Word 2007 legacy-derived documentProtection hash is the password verifier Word 2007 writes when a user applies editing or formatting restrictions to a `.docx` document (the "Restrict Editing" / "Protect Document" feature).
 - It appears in the OPC part `word/settings.xml` as attributes of the `<w:documentProtection>` element, using the `crypt*` attribute schema (`w:cryptAlgorithmSid`, `w:cryptSpinCount`, `w:hash`, `w:salt`, etc.).
-- The same mechanism is used by `<w:writeProtection>` in `word/settings.xml` for the "password to modify" write-reservation gate, when the `crypt*` attributes are present.
+- `<w:writeProtection>` in `word/settings.xml` (the "password to modify" gate) can carry the same `crypt*` attributes, but it does **not** use this mechanism: Word hashes the modify password itself with the plain ISO KDF, using the hash that `cryptAlgorithmSid` names. Every real `writeProtection` file in the test corpus (Word 2007, 2010, 2013, 2016) verifies that way and none verifies with the legacy pre-stage. The reason is what Word keeps in memory: for document protection only the 32-bit key a `.doc` stores in `lKeyProtDoc`, for the write-reservation password the password itself.
 - This construction is a three-stage key derivation function that differs from the clean ISO hash (documented in [iso-protection-hash.md](./iso-protection-hash.md)) in three critical ways:
   - **Legacy pre-stage:** inserts a 32-bit legacy hash before the iterated cryptographic hash
-  - **Salt appended:** the initial hash is `H(X || salt)`, not `H(salt || password)` as in ISO
+  - **Salt prepended:** the initial hash is `H(salt || X)`, the same order as ISO. [MS-OE376] SS2.1.410 note f says Word appends the salt; real files verify only with it prepended
   - **ASCII password input:** the password enters as single-byte ASCII (max 15 chars), not as raw UTF-16LE
 - The three stages are:
   1. **Stage 1 (legacy 32-bit hash):** The single-byte ASCII password is run through `CreatePasswordVerifier_Method2` ([MS-OFFCRYPTO] SS2.3.7.4), which combines the 16-bit XOR key from `CreateXorKey_Method1` ([MS-OFFCRYPTO] SS2.3.7.2) and the 16-bit verifier from `CreatePasswordVerifier_Method1` ([MS-OFFCRYPTO] SS2.3.7.1) into a single 32-bit DWORD.
@@ -338,9 +338,9 @@ FUNCTION DocumentProtectionHash(Password, salt, cryptAlgorithmSid, cryptSpinCoun
     #   "7EEDCE64" -> 37 00 45 00 45 00 44 00 43 00 45 00 36 00 34 00
 
     # Initial hash: salt is APPENDED to X
-    # [MS-OE376] §2.1.410 note f: "Word appends the salt attribute to the password"
+    # ([MS-OE376] §2.1.410 note f says "appends"; real Word files verify only with the salt first)
     # [MS-OE376] §2.1.410 note k: use binary form of salt, not base64 text
-    SET H_init TO H(X || salt)
+    SET H_init TO H(salt || X)
 
     # The initial hash is NOT counted as a spin iteration
     # [MS-OE376] §2.1.410 note g
@@ -359,7 +359,7 @@ FUNCTION DocumentProtectionHash(Password, salt, cryptAlgorithmSid, cryptSpinCoun
 END FUNCTION
 ```
 
-**Critical note on salt ordering:** This Word 2007 construction **appends** the salt to the password-derived block `X` in the initial hash: `H_init = H(X || salt)` ([MS-OE376] SS2.1.410 note f). This is the opposite of the ISO variant ([MS-OI29500] SS2.1.402 note a; [MS-OFFCRYPTO] SS2.4.2.4), where the salt is **prepended**: `H0 = H(salt || password)`. See [iso-protection-hash.md](./iso-protection-hash.md).
+**Critical note on salt ordering:** [MS-OE376] SS2.1.410 note f states that Word appends the salt (`H(X || salt)`), but every real `documentProtection` hash in the test corpus (Word 2007, 2010, 2013 and 2016, three different passwords) verifies only with the salt **prepended**: `H_init = H(salt || X)`. That is the same order as the ISO variant ([MS-OI29500] SS2.1.402 note a; [MS-OFFCRYPTO] SS2.4.2.4), and it is the order the toolkit implements. See [iso-protection-hash.md](./iso-protection-hash.md).
 
 **Critical note on counter ordering:** The iteration counter is appended to the previous hash: `H_n = H(H_{n-1} || LE32(count))`. The counter is a little-endian 32-bit unsigned integer, starting at 0 and incrementing by 1. The initial hash `H_init` is not counted as a spin iteration; the first spin iteration uses `count = 0` and the last uses `count = cryptSpinCount - 1` ([MS-OE376] SS2.1.410 notes e, g).
 
@@ -386,7 +386,7 @@ FUNCTION VerifyDocumentProtection(candidatePassword, salt, cryptAlgorithmSid,
 END FUNCTION
 ```
 
-Password verification for write protection (`<w:writeProtection>` with `crypt*` attributes) uses the identical procedure ([MS-OFFCRYPTO] SS2.4.1; [MS-OE376] SS2.1.438).
+Password verification for write protection (`<w:writeProtection>` with `crypt*` attributes) does not use this procedure. The stored value is the plain ISO hash of the password, computed with the hash that `cryptAlgorithmSid` names ([iso-protection-hash.md](./iso-protection-hash.md)); this is verified on real Word 2007-2016 files, although [MS-OE376] SS2.1.438 cross-references the documentProtection notes.
 
 ## 7. Reference Constants
 
@@ -483,7 +483,7 @@ The following table summarizes the differences between this Word 2007 legacy-der
 | Attribute schema | `crypt*` (`w:cryptAlgorithmSid`, `w:hash`, `w:salt`, `w:cryptSpinCount`) | `*Value` (`w:algorithmName`, `w:hashValue`, `w:saltValue`, `w:spinCount`) |
 | Legacy pre-stage | Yes: password -> 32-bit DWORD -> reversed hex -> UTF-16LE (16 bytes) | No: raw password encoded directly as UTF-16LE |
 | Password input to hash | 16-byte UTF-16LE hex string derived from legacy hash | UTF-16LE encoding of the raw Unicode password |
-| Salt ordering in initial hash | **Appended**: `H(X \|\| salt)` ([MS-OE376] SS2.1.410 note f) | **Prepended**: `H(salt \|\| password)` ([MS-OI29500] SS2.1.402 note a; [MS-OFFCRYPTO] SS2.4.2.4) |
+| Salt ordering in initial hash | **Prepended**: `H(salt \|\| X)` (verified on real files; [MS-OE376] SS2.1.410 note f says appended) | **Prepended**: `H(salt \|\| password)` ([MS-OI29500] SS2.1.402 note a; [MS-OFFCRYPTO] SS2.4.2.4) |
 | Hash function selection | Numeric `cryptAlgorithmSid` (CryptoAPI ALG_SID) | String `algorithmName` (e.g. `"SHA-1"`, `"SHA-512"`) |
 | Iteration count range | 0 — 5,000,000 ([MS-OE376] SS2.1.410 note j) | 0 — 10,000,000 ([MS-OI29500] SS2.1.402 note d) |
 | Password domain | Single-byte ASCII, 1–15 characters | Unicode, 1–255 characters ([MS-OFFCRYPTO] SS2.4.2.4) |

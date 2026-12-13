@@ -61,16 +61,16 @@ Office 2013 changed the default ISO protection hash from **SHA-1 to SHA-512**, m
 | Shared revisions | `xl/workbook.xml` `<workbookProtection revisions*>` | `STRIP` | ISO SHA-512 | hashcat 25300 |
 | Write-reservation (modify) | `xl/workbook.xml` `<fileSharing>` | `STRIP` | ISO SHA-512 | hashcat 25300 |
 | Allow-edit-ranges | `xl/worksheets/sheetN.xml` `<protectedRange>` | `STRIP` | ISO SHA-512 | hashcat 25300 |
-| Restrict editing | `word/settings.xml` `<w:documentProtection>` | `STRIP` | ISO SHA-512 | hashcat 25300 |
-| Modify (Word) | `word/settings.xml` `<w:writeProtection>` | `STRIP` | ISO SHA-512 | hashcat 25300 |
-| Modify (PowerPoint) | `ppt/presentation.xml` `<p:modifyVerifier>` | `STRIP` | ISO SHA-512 | hashcat 25300 |
+| Restrict editing | `word/settings.xml` `<w:documentProtection>` | `STRIP` | salted hash over Word's legacy 32-bit key (kdf `crypt`), `crypt*` spelling | no hashcat mode: 25300 hashes the password itself |
+| Modify (Word) | `word/settings.xml` `<w:writeProtection>` | `STRIP` | plain ISO hash of the password (kdf `iso`), `crypt*` spelling | hashcat 25300 when SHA-512 / spinCount 100000 |
+| Modify (PowerPoint) | `ppt/presentation.xml` `<p:modifyVerifier>` | `STRIP` | plain ISO hash of the password, `cryptAlgorithmSid` spelling | hashcat 25300 when SHA-512 / spinCount 100000 |
 | VBA project lock | `vbaProject.bin` `PROJECT` stream `DPB` | `STRIP` / `CRACK` | SHA-1 or cleartext | hashcat 110 |
 | Digital signature | `_xmlsignatures/` parts | `NONE` | public-key | Not password-recoverable |
 | IRM / Rights Management | `\EncryptionInfo` vMinor=3 | `NONE` | off-file (cert/RMS) | Not password-recoverable |
 
 ### .xlsb binary protection
 
-Excel Binary Workbook (`.xlsb`) files carry protection in BIFF12 binary records (`BrtSheetProtectionIso`, `BrtBookProtectionIso`, `BrtRangeProtectionIso`, etc.) instead of XML attributes. The toolkit parses these via a BIFF12 record walk and extracts the same `IsoPasswordData` body. The hashcat mode and recovery are identical to the XML path.
+Excel Binary Workbook (`.xlsb`) files carry protection in BIFF12 binary records instead of XML attributes. Every strong-hash record (`BrtSheetProtectionIso`, `BrtBookProtectionIso`, `BrtRangeProtectionIso`, `BrtFileSharingIso`, `BrtCsProtectionIso`) is immediately followed by its legacy sibling (`BrtSheetProtection` 535, `BrtBookProtection` 534, `BrtRangeProtection` 536, `BrtFileSharing` 548, `BrtCsProtection` 669), which carries the lock flags and, in files written by Excel 2007 and 2010, the 16-bit legacy verifier on its own. The toolkit walks the records, decides "protected" from the lock fields (`fLocked`, `wFlags`), extracts the `IsoPasswordData` hash or reports the 16-bit verifier as collidable, and `opt advanced bypass` drops or resets the records. The hashcat mode and recovery of the strong hash are identical to the XML path.
 
 ## Recovery summary
 
@@ -81,7 +81,7 @@ Excel Binary Workbook (`.xlsb`) files carry protection in BIFF12 binary records 
 | Open (OneNote agile) | `CRACK` | 9600 (default) / 9500 / 9400 / 9800 | `opt advanced extract` |
 | Open (Access .accdb, agile SHA-512 / AES-256 as written by Access 2013+) | `CRACK` | 9600 | `opt advanced extract` / `opt advanced decrypt` |
 | Sheet / Workbook / Modify / Range / Revisions (ISO SHA-512) | `STRIP` | 25300 | `opt advanced bypass` / `opt advanced extract` |
-| Restrict editing (ISO SHA-512) | `STRIP` | 25300 | `opt advanced bypass` / `opt advanced extract` |
+| Restrict editing (Word legacy-key hash) | `STRIP` | — | `opt advanced bypass` / `opt advanced extract --format opt` |
 | VBA project lock | `STRIP` | 110 | `opt advanced bypass` / `opt advanced extract` |
 | Digital signature | `NONE` | — | `opt advanced bypass --remove-signatures` |
 | IRM / Rights Management | `NONE` | — | not recoverable |
