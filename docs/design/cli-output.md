@@ -81,6 +81,7 @@ visio.vsdx         encrypted:agile-sha512  info:shape-locked
 |---|---|
 | `info:signed` | File has a digital signature (PKI integrity, can be stripped) |
 | `info:pst-encoded` | PST body uses keyless permute/cyclic cipher (decoded automatically) |
+| `info:page-encoded` | Access or Money database pages are RC4-encoded with a key stored in the file (decoded automatically, no password involved) |
 | `info:design-locked` | InfoPath designMode=protected (application-level flag) |
 | `info:shape-locked` | Visio Lock* cells (UI-level advisory, no password) |
 

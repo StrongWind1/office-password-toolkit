@@ -63,7 +63,6 @@ from office_password_toolkit.detect import detect as detect_file
 from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
 from office_password_toolkit.extract import extract_hashes
 from office_password_toolkit.formats import handler_for
-from office_password_toolkit.formats.access import AccessEngine, decode_jet_password, read_header
 from office_password_toolkit.formats.base import HandlerNotImplementedError
 from office_password_toolkit.models import (
     ContainerKind,
@@ -200,6 +199,9 @@ _OFFICE_EXTENSIONS: frozenset[str] = frozenset(
         ".mdw",
         ".mda",
         ".accdr",
+        ".accda",
+        ".accdt",
+        ".accdu",
         # Money (MSISAM Jet databases)
         ".mny",
         # Visio
@@ -309,6 +311,7 @@ _GATE_HUMAN_DESCRIPTIONS: Final[dict[GateType, tuple[str, str]]] = {
     GateType.SIGNATURE: ("Digital signature", "Digital signatures"),
     GateType.IRM: ("Rights management (IRM)", "Rights management (IRM)"),
     GateType.MAIL_BODY: ("Mail body cipher", "Mail body cipher"),
+    GateType.ENCODING: ("Page encoding (no password)", "Page encoding (no password)"),
 }
 
 
@@ -1008,9 +1011,8 @@ def _info_print_single(file_result: _FileResult) -> None:
     if not file_result.gates:
         _err.print("  No protection.")
         return
-    open_gates = [g for g in file_result.gates if g.gate is GateType.OPEN]
-    for og in open_gates:
-        _err.print(f"  {_describe_open_gate(og)}")
+    for description in dict.fromkeys(_describe_open_gate(g) for g in file_result.gates if g.gate is GateType.OPEN):
+        _err.print(f"  {description}")
     for line in _describe_protection_gates(file_result.gates):
         _err.print(f"  {line}")
     _err.print(f"  {_action_hint(file_result.gates, file_result.path)}")
@@ -1185,7 +1187,7 @@ def info(
 # ==========================================================================
 # unlock command -- recovery ladder helpers
 # ==========================================================================
-def _unlock_decode(path: Path, result: DetectResult, gates: list[Gate], tmp_dir: Path) -> tuple[Path | None, bool]:
+def _unlock_decode(path: Path, result: DetectResult, tmp_dir: Path) -> tuple[Path | None, bool]:
     """Step 1: undo keyless obfuscation and read out passwords that are stored recoverably.
 
     Handles the Outlook PST/OST body cipher (writes a decoded store into
@@ -1195,7 +1197,7 @@ def _unlock_decode(path: Path, result: DetectResult, gates: list[Gate], tmp_dir:
     Returns ``(decoded_file, password_recovered)``.
     """
     if result.container is ContainerKind.ACCESS:
-        return None, _unlock_decode_access(path, gates)
+        return None, _unlock_decode_access(path)
     if result.container is ContainerKind.ACCESS_MDW:
         return None, _unlock_decode_mdw(path)
     if result.container is ContainerKind.PST:
@@ -1218,24 +1220,21 @@ def _unlock_decode_pst(path: Path, tmp_dir: Path) -> Path | None:
     return decode_target
 
 
-def _decodable_jet_password(path: Path, gates: list[Gate]) -> str | None:
-    """Return the Jet database password when the header stores it recoverably, else ``None``.
+def _recoverable_database_password(path: Path) -> str | None:
+    """Return the Access database password when the file stores it recoverably, else ``None``.
 
-    Only a database whose open gate is a header decode qualifies.  Databases
-    with real encryption (ACE, Money's MSISAM) keep other data in the same
+    The handler decides: only header-keyed databases qualify.  Databases with
+    real encryption (ACE, password-keyed Money) keep other data in the same
     header bytes, and decoding those would print garbage.
     """
-    if not any(g.gate is GateType.OPEN and g.recovery is RecoveryClass.DECODE for g in gates):
-        return None
-    header = read_header(path)
-    if header is None or header.engine not in (AccessEngine.JET3, AccessEngine.JET4):
-        return None
-    return decode_jet_password(header).recovered or None
+    recover = getattr(handler_for(ContainerKind.ACCESS), "recover_password", None)
+    recovered = recover(path) if recover is not None else None
+    return recovered if isinstance(recovered, str) else None
 
 
-def _unlock_decode_access(path: Path, gates: list[Gate]) -> bool:
+def _unlock_decode_access(path: Path) -> bool:
     """Recover a Jet .mdb password instantly (DECODE class) and print it; report whether one was found."""
-    recovered = _decodable_jet_password(path, gates)
+    recovered = _recoverable_database_password(path)
     if recovered is None:
         return False
     _err.print(f"  [green]Database password recovered:[/] [bold]{recovered!r}[/]")
@@ -1361,7 +1360,7 @@ def _unlock_one_file(path: Path, request: _UnlockRequest, stats: _UnlockStats) -
 def _unlock_ladder(path: Path, result: DetectResult, gates: list[Gate], request: _UnlockRequest, *, tmp: Path, stats: _UnlockStats) -> int:
     """Walk decode, decrypt, collide and strip for one file whose gates are known."""
     source = path
-    decoded, recovered = _unlock_decode(path, result, gates, tmp)
+    decoded, recovered = _unlock_decode(path, result, tmp)
     if decoded is not None:
         source = decoded
     if recovered:
@@ -1652,7 +1651,7 @@ def _decode_access(path: Path) -> None:
     plaintext in the header -- it is recovered instantly, no cracking involved.
     ACE .accdb and Money databases use real encryption and need ``decrypt``.
     """
-    recovered = _decodable_jet_password(path, _get_gates(path))
+    recovered = _recoverable_database_password(path)
     if recovered is None:
         _err.print("[yellow]No database password can be decoded from this file's header: none is set, or the database uses real encryption (try `opt advanced decrypt`).[/]")
         raise typer.Exit(code=EXIT_UNSUPPORTED)

@@ -649,10 +649,10 @@ def _encoding_gate(db: _Database) -> Gate | None:
     """Enumerate the keyless page-encoding gate (DECODE) of an encoded Jet or header-keyed Money file."""
     if db.pages is _Pages.ENCODED:
         note = "Jet page encoding: every page after the header is RC4-encrypted with the key stored in the header XOR the page number. No password protects it; bypass writes a decoded copy"
-        return Gate(GateType.OPEN, RecoveryClass.DECODE, where="every page after the header (key at header offset 0x3E)", note=note)
+        return Gate(GateType.ENCODING, RecoveryClass.DECODE, where="every page after the header (key at header offset 0x3E)", note=note)
     if db.pages is _Pages.HEADER_KEYED:
         note = "MSISAM page encoding (Money 2000/2001): pages 1-14 are RC4-encrypted with a key derived from the header alone. No password is needed to decode; bypass writes a decoded Jet 4 copy"
-        return Gate(GateType.OPEN, RecoveryClass.DECODE, where="pages 1-14 (key derived from header offsets 0x04, 0x42 and 0x72)", note=note)
+        return Gate(GateType.ENCODING, RecoveryClass.DECODE, where="pages 1-14 (key derived from header offsets 0x04, 0x42 and 0x72)", note=note)
     return None
 
 

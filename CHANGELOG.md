@@ -57,6 +57,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Access: the VBA project lock is read from the live project through the database catalog and reported only when the project is actually protected. A raw search for `DPB=` used to pick up stale copies on unused pages and flag every database that merely contained a project.
+- Access: page-encoded Jet databases are read through their decoded pages, so their VBA lock and linked-table passwords are no longer missed. They are reported with a "page encoding" gate, not as password-protected, and `bypass` / `unlock` write the decoded database.
+- Access: `bypass` and `unlock` remove a Jet database password and unlock a locked VBA project in `.mdb` and `.accdb`; they used to copy the file unchanged.
+- Access: linked-table passwords are read from the catalog in Jet 3, Jet 4 and `.accdb`, and are no longer cut short or padded with neighbouring bytes.
+- Access 2010 `.accdb` files are labelled SHA-1 / AES-128 and hashcat 9500; a hashcat mode is shown only when hashcat accepts the line. The encryption provider is taken from the encryption structure, and unsupported providers are reported instead of hidden.
+- Money 2000/2001 files are decoded to a readable database (pages 1-14 are RC4-encoded with a header-derived key); they used to be reported as unencrypted and copied through unreadable.
+- Money 2002+ decrypted output is a standard Jet database and no longer reports as encrypted.
+- Jet 3 database passwords are decoded in the database's own code page, and a trailing space is kept.
+- Truncated or unreadable Access and workgroup files raise an error instead of reading as "no protection".
 - `opt unlock` discarded a successful decryption when the decrypted file still carried a gate it could not strip: it printed "Decrypted", exited 0 and wrote nothing. The decrypted file is now always written, with a note about what remains.
 - `opt unlock` no longer writes an `.unlocked` file that is still encrypted. A file that cannot be opened gets no output; its hash goes to stdout in the format of the hashcat mode announced for it.
 - Protection that is present but cannot be removed is now reported as such (exit 2). A bypass that changed nothing used to be read as "nothing to strip". `opt advanced strip` no longer reports success when nothing changed, and `bypass` / `strip` on an encrypted file say that it is encrypted (exit 4) and leave no output behind.

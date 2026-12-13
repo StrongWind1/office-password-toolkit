@@ -548,11 +548,11 @@ def test_engine_written_encoded_databases() -> None:
     jet3 = LAB / "o2003__mdb-jet3-v30-encoded-accounts.mdb"
     assert HANDLER.is_encrypted(jet3) is False
     (gate,) = HANDLER.gates(jet3)
-    assert (gate.gate, gate.recovery) == (GateType.OPEN, RecoveryClass.DECODE)
+    assert (gate.gate, gate.recovery) == (GateType.ENCODING, RecoveryClass.DECODE)
     assert "page encoding" in gate.note and "No password" in gate.note
     assert HANDLER.recover_password(jet3) is None
     jet4 = LAB / "o2003__db4.mdb"
-    assert _gate_kinds(jet4) == [(GateType.OPEN, RecoveryClass.DECODE), (GateType.OPEN, RecoveryClass.DECODE)]
+    assert _gate_kinds(jet4) == [(GateType.OPEN, RecoveryClass.DECODE), (GateType.ENCODING, RecoveryClass.DECODE)]
     assert HANDLER.recover_password(jet4) == "open123"
 
 
@@ -588,7 +588,7 @@ def test_encoding_hides_nothing_from_the_handler(tmp_path: Path) -> None:
     locked = (LAB / "o2003__utility.mda").read_bytes()
     encoded = _write(tmp_path, "utility.encoded.mda", _encode_database(locked, 0x5A3C9E17))
     assert b"CMG=" in locked and b"CMG=" not in encoded.read_bytes()
-    assert _gate_kinds(encoded) == [(GateType.OPEN, RecoveryClass.DECODE), (GateType.VBA_PROJECT, RecoveryClass.STRIP)]
+    assert _gate_kinds(encoded) == [(GateType.ENCODING, RecoveryClass.DECODE), (GateType.VBA_PROJECT, RecoveryClass.STRIP)]
     out = tmp_path / "utility.out.mda"
     assert HANDLER.bypass(encoded, out) == 2
     assert HANDLER.gates(out) == []
@@ -658,7 +658,7 @@ def test_money_2001_pages_are_encoded_with_a_header_derived_key() -> None:
     names = {entry.name for entry in reader.catalog()}
     assert {"ACCT", "ADDR", "MSysObjects"} <= names
     assert HANDLER.is_encrypted(MONEY_2001) is False
-    assert _gate_kinds(MONEY_2001) == [(GateType.OPEN, RecoveryClass.DECODE), (GateType.OPEN, RecoveryClass.DECODE)]
+    assert _gate_kinds(MONEY_2001) == [(GateType.OPEN, RecoveryClass.DECODE), (GateType.ENCODING, RecoveryClass.DECODE)]
     assert HANDLER.recover_password(MONEY_2001) == "TEST12345"
     assert HANDLER.extract(MONEY_2001) == []
 
