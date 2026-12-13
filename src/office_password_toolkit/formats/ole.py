@@ -54,6 +54,7 @@ from office_password_toolkit.crypto.rc4legacy import Rc4Scheme, Rc4StreamParams
 from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
 from office_password_toolkit.formats import cfb
 from office_password_toolkit.formats.base import FormatHandler, HandlerNotImplementedError
+from office_password_toolkit.formats.compound_file import CompoundNode, read_tree, write_tree
 from office_password_toolkit.models import (
     ContainerKind,
     ExtractedHash,
@@ -89,6 +90,10 @@ _VERSION_MINOR_STANDARD: Final = 0x0002  # ECMA-376 standard (and CryptoAPI RC4)
 
 # --- FibBase bit layout ([MS-DOC] Section 2.5.2) -------------------------------
 _FIB_WIDENT: Final = 0xA5EC  # magic that opens every Word 97+ FIB
+# Word 6.0/95 FIB magic. [MS-DOC] does not cover this single-stream layout; the flag
+# word and lKey sit at the same offsets, and the Dop is a bare 84-byte DopBase.
+_FIB_WIDENT_WORD6: Final = 0xA5DC
+_FIB_WORD6_FCLCB_OFFSET: Final = 0x58  # first (fc, lcb) pair of a Word 6.0/95 FIB; same pair order as FibRgFcLcb97
 _FIB_FLAGS_OFFSET: Final = 10  # offset of the 16-bit flag word in FibBase
 _FIB_IKEY_OFFSET: Final = 14  # offset of IKey/lKey (u32): XOR verifier or header size
 _FIB_BIT_FENCRYPTED: Final = 8  # fEncrypted
@@ -106,15 +111,35 @@ _FCLCB_INDEX_STTBF_ASSOC: Final = 32  # fcSttbfAssoc / lcbSttbfAssoc
 _FCLCB_PAIR_LEN: Final = 8  # fc(4) + lcb(4)
 
 # --- DopBase restrict-editing fields ([MS-DOC] Section 2.7.2) ------------------
-# lKeyProtDoc is the 32-bit legacy document-protection verifier; the fProt* bits sit in
-# the second 32-bit flag dword at DopBase offset 4 (letters map to bit positions).
+# lKeyProtDoc is the 32-bit legacy document-protection verifier; the three lock bits
+# sit in the second 32-bit flag dword at DopBase offset 4. fRevMarking (bit 15 of the
+# same dword) only says that change tracking is on; it is not a protection flag.
+_DOP_BASE_LEN: Final = 84  # size of DopBase, the part every Dop version starts with
 _DOP_FLAGS2_OFFSET: Final = 4  # second bitfield dword inside DopBase
-_DOP_LKEYPROTDOC_OFFSET: Final = 80  # lKeyProtDoc (u32) inside DopBase
-_DOP_BIT_FREVMARKING: Final = 15  # V - fRevMarking
-_DOP_BIT_FLOCKATN: Final = 20  # a - fLockAtn
-_DOP_BIT_FPROTENABLED: Final = 25  # f - fProtEnabled
-_DOP_BIT_FLOCKREV: Final = 30  # k - fLockRev
-_DOP_PROTECTION_BITS: Final = (_DOP_BIT_FREVMARKING, _DOP_BIT_FLOCKATN, _DOP_BIT_FPROTENABLED, _DOP_BIT_FLOCKREV)
+_DOP_LKEYPROTDOC_OFFSET: Final = 78  # lKeyProtDoc (u32) inside DopBase; the saved view/zoom word follows at 82
+_DOP_BIT_FLOCKATN: Final = 20  # a - fLockAtn: comments-only, or read-only with Dop2003.fTreatLockAtnAsReadOnly
+_DOP_BIT_FPROTENABLED: Final = 25  # f - fProtEnabled: form fields only
+_DOP_BIT_FLOCKREV: Final = 30  # k - fLockRev: every edit is tracked
+_DOP_PROTECTION_BITS: Final = (_DOP_BIT_FLOCKATN, _DOP_BIT_FPROTENABLED, _DOP_BIT_FLOCKREV)
+
+# --- Dop2003 protection fields ([MS-DOC] Section 2.7.7) ------------------------
+# Dop2003 appends 22 bytes to the 594-byte Dop2002. Its first dword holds the
+# formatting-restriction ("style lock") bits; the next byte holds the Word 2003+
+# statement of the enforced editing restriction.
+_DOP2003_FLAGS_OFFSET: Final = 594  # u32: fTreatLockAtnAsReadOnly .. fStyleLockQFSet
+_DOP2003_MODE_OFFSET: Final = 598  # u8: fEnforceDocProt (bit 3) and iDocProtCur (bits 4-6)
+_DOP2003_LEN: Final = 616  # a Dop at least this long carries the Dop2003 fields
+_DOP2003_BIT_FTREATLOCKATNASREADONLY: Final = 0  # A - fLockAtn means read-only, not comments
+_DOP2003_BIT_FSTYLELOCKENFORCED: Final = 5  # F - formatting restrictions are enforced
+_DOP2003_BIT_FFAKELOCKATN: Final = 6  # G - fLockAtn only stands in for the style lock in older readers
+_DOP2003_BIT_FENFORCEDOCPROT: Final = 3  # R - enforce the mode in iDocProtCur
+_DOP2003_IDOCPROTCUR_SHIFT: Final = 4
+_DOP2003_IDOCPROTCUR_MASK: Final = 0x7
+# iDocProtCur values: which editing restriction fEnforceDocProt enforces.
+_DOCPROT_REVISIONS: Final = 0
+_DOCPROT_COMMENTS: Final = 1
+_DOCPROT_FORMS: Final = 2
+_DOCPROT_READ_ONLY: Final = 3
 
 # --- SttbfAssoc ([MS-DOC] Section 2.9.276) ------------------------------------
 _STTB_EXTEND_MARKER: Final = 0xFFFF  # fExtend: strings are Unicode (UTF-16LE)
@@ -124,17 +149,39 @@ _ASSOC_WRITE_RESERVATION_INDEX: Final = 0x11  # SttbfAssoc entry holding the mod
 # --- BIFF record types ([MS-XLS] Section 2.3) ---------------------------------
 _RT_BOF: Final = 0x0809  # Beginning Of File (must not be encrypted)
 _RT_FILEPASS: Final = 0x002F  # FilePass -- selects the open-encryption scheme
+_RT_EOF: Final = 0x000A  # closes the substream opened by the matching BOF
+_RT_PROTECT: Final = 0x0012  # fLock: the sheet / the workbook structure is protected ([MS-XLS] Section 2.4.207)
 _RT_PASSWORD: Final = 0x0013  # 16-bit sheet/workbook protection verifier
+_RT_WINPROTECT: Final = 0x0019  # fLockWn: the workbook windows are locked ([MS-XLS] Section 2.4.347)
 _RT_FILESHARING: Final = 0x005B  # write-reservation (modify) 16-bit verifier
+_RT_OBJPROTECT: Final = 0x0063  # fLockObj: objects on a protected sheet ([MS-XLS] Section 2.4.183)
+_RT_WRITEPROTECT: Final = 0x0086  # empty record whose presence marks the file write-protected ([MS-XLS] Section 2.4.350)
+_RT_SCENPROTECT: Final = 0x00DD  # fScenProtect: scenarios on a protected sheet ([MS-XLS] Section 2.4.245)
+_RT_PROT4REV: Final = 0x01AF  # fRevLock: the shared-workbook revision log may not be removed ([MS-XLS] Section 2.4.205)
 _RT_PROT4REVPASS: Final = 0x01BC  # shared-revisions 16-bit verifier
-_RT_FEAT: Final = 0x0867  # Feat record carrying per-feature data ([MS-XLS] Section 2.4.99)
-_FEAT_ISF_PROTECTION: Final = 0x0002  # SharedFeatureType ISFPROTECTION ([MS-XLS] Section 2.5.124)
-_FEAT_HEADER_FIXED: Final = 9  # isf(2) + reserved1(1) + reserved2(4) + cRef(2) in FeatHdrData
-_FEAT_REF8_SIZE: Final = 8  # each Ref8 entry is 8 bytes (rwFirst(2) + rwLast(2) + colFirst(2) + colLast(2))
-_FEAT_CBFEATDATA_SIZE: Final = 4  # cbFeatData u32
-_FEAT_RESERVED3_SIZE: Final = 2  # reserved3 u16
-_FEAT_FSD_SIZE: Final = 4  # FeatProtection.fSD u32 ([MS-XLS] Section 2.5.124)
+_RT_FEAT: Final = 0x0868  # Feat: one shared-feature instance ([MS-XLS] Section 2.4.111); 0x0867 is FeatHdr
+_FRT_HEADER_LEN: Final = 12  # FrtHeader that opens every future record: rt(2) + grbitFrt(2) + reserved(8)
+_FEAT_ISF_PROTECTION: Final = 0x0002  # SharedFeatureType ISFPROTECTION: an allow-edit range
+_FEAT_CREF_OFFSET: Final = 7  # cref follows isf(2) + reserved1(1) + reserved2(4)
+_FEAT_FIXED_LEN: Final = 15  # isf(2) + reserved1(1) + reserved2(4) + cref(2) + cbFeatData(4) + reserved3(2); refs follow
+_FEAT_REF8_SIZE: Final = 8  # each Ref8U is rwFirst(2) + rwLast(2) + colFirst(2) + colLast(2)
+_FEAT_FSD_SIZE: Final = 4  # FeatProtection.fSD + reserved (u32, [MS-XLS] Section 2.5.124)
+_FEAT_WPASSWORD_SIZE: Final = 4  # FeatProtection.wPassword: the 16-bit verifier in a 32-bit field
 _RT_BOUNDSHEET8: Final = 0x0085  # sheet directory (lbPlyPos must stay plaintext)
+_PROTECTION_RECORDS: Final = frozenset({_RT_PROTECT, _RT_PASSWORD, _RT_WINPROTECT, _RT_FILESHARING, _RT_OBJPROTECT, _RT_WRITEPROTECT, _RT_SCENPROTECT, _RT_PROT4REV, _RT_PROT4REVPASS})
+
+# BOF.vers ([MS-XLS] Section 2.4.21). Only BIFF8 is specified by [MS-XLS]; an Excel
+# 5.0/95 ``Book`` stream says 0x0500 and its FilePass has no wEncryptionType word.
+_BOF_VERS_BIFF8: Final = 0x0600
+_BOF_VERS_BIFF5: Final = 0x0500  # Excel 5.0 and Excel 95 (BIFF5 / BIFF7)
+_BOF_MIN_LEN: Final = 4  # vers(2) + dt(2) are all this handler reads
+_LEGACY_FILEPASS_LEN: Final = 4  # Excel 5.0/95 FilePass: key(2) + verifier(2)
+
+# BIFF streams other than the workbook that [MS-XLS] Section 2.2.10 encrypts.
+_REVISION_STREAM: Final = "Revision Log"  # shared-workbook change log ([MS-XLS] Section 2.1.7.14)
+_PIVOT_CACHE_STORAGE: Final = "_SX_DB_CUR"  # one BIFF stream per PivotCache ([MS-XLS] Section 2.1.7.12)
+# The RC4 CryptoAPI encrypted summary stream of Word and Excel ([MS-OFFCRYPTO] Section 2.3.5.4).
+_ENCRYPTED_SUMMARY: Final = "encryption"
 
 # BOF.dt (docType, [MS-XLS] Section 2.4.21) distinguishes the substream a record
 # lives in. A Password record (0x13) in the globals substream is protect-WORKBOOK;
@@ -143,8 +190,7 @@ _BOF_DT_OFFSET: Final = 2  # dt sits at offset 2 in the BOF body (after vers)
 _BOF_DT_GLOBALS: Final = 0x0005  # workbook globals substream
 _BOF_DT_WORKSHEET: Final = 0x0010  # worksheet or dialog-sheet substream
 _BOUNDSHEET8_PLAINTEXT_PREFIX: Final = 4  # lbPlyPos: first 4 bytes stay in the clear
-_XLS_XORKEY_OFFSET: Final = 2  # XorKey u16 offset inside the FilePass body
-_XLS_VERIFIER_OFFSET: Final = 4  # verificationBytes u16 offset inside the FilePass body
+_XLS_XORKEY_OFFSET: Final = 2  # XorKey u16 offset inside the BIFF8 FilePass body; verificationBytes (u16) follows it
 # Records that [MS-XLS] Section 2.4.117 forbids from being obfuscated/encrypted.
 _BIFF_UNENCRYPTED: Final = frozenset(
     {_RT_BOF, _RT_FILEPASS, 0x0194, 0x0195, 0x00E1, 0x0196, 0x0138},
@@ -223,13 +269,14 @@ _XOR_ARRAY_SLOTS: Final = 16  # the obfuscation array is always 16 bytes ([MS-OF
 _RC4_MD5_HEADER_LEN: Final = 48  # salt(16) + encVerifier(16) + encVerifierHash(16)
 
 # --- Hashcat oldoffice version digits ------------------------------------------
-# The digit is metadata only (the crypto is identical); office2john assigns
-# 0 = Excel, 1 = Word for RC4+MD5, and 3/4 = 40/128-bit for RC4-CryptoAPI. We
-# mirror that so extracted lines match office2john byte-for-byte.
+# For RC4+MD5 the digit is metadata only (the crypto is identical): office2john
+# assigns 0 = Excel, 1 = Word. For RC4-CryptoAPI the digit carries the key size --
+# hashcat reads 3 as a 40-bit and 4 as a 128-bit key -- so it comes from
+# rc4legacy.rc4_cryptoapi_version_digit(), which has no digit for any other size.
 _DIGIT_MD5_XLS: Final = 0
 _DIGIT_MD5_DOC: Final = 1
 _DIGIT_CAPI_40: Final = 3
-_DIGIT_CAPI_128: Final = 4
+_KEY_BITS_STEP: Final = 8  # CryptoAPI RC4 key sizes run from 40 to 128 bits in steps of 8
 _KEY_BITS_40: Final = 40
 _KEY_BITS_128: Final = 128
 _KEY_BITS_256: Final = 256
@@ -275,8 +322,13 @@ class _Rc4Open:
     """A parsed legacy RC4 document-open descriptor (both MD5 and CryptoAPI).
 
     Bundled so the extractor/gate/decrypt helpers take a single value instead of
-    six positional arguments. ``second_block`` is the 40-bit CryptoAPI MITM field
-    (empty otherwise); ``digit`` is the ``$oldoffice$`` version digit.
+    six positional arguments. ``digit`` is the ``$oldoffice$`` version digit, or
+    ``None`` for a CryptoAPI key size hashcat cannot express (anything but 40 and
+    128 bits). ``second_block`` is the optional sixth token of a 40-bit CryptoAPI
+    line: 32 ciphertext bytes that hashcat decrypts with the block-1 key and
+    accepts only when at least ten of them come out as zero. It is empty unless the
+    caller knows that plaintext is zero-rich; a caller that cannot know must leave
+    it empty, or the correct password is rejected.
     """
 
     scheme: Rc4Scheme
@@ -284,7 +336,7 @@ class _Rc4Open:
     key_bits: int
     enc_verifier: bytes
     enc_verifier_hash: bytes
-    digit: int
+    digit: int | None
     second_block: bytes = b""
 
     @property
@@ -298,12 +350,18 @@ class _Rc4Open:
         return self.is_md5 or self.key_bits == _KEY_BITS_40
 
     def hash_line(self) -> str:
-        """Format the ``$oldoffice$`` line hashcat 9700/9800 consumes."""
+        """Format the line to hand out for this descriptor.
+
+        That is the ``$oldoffice$`` line hashcat 9700/9800 consumes, or -- for a
+        CryptoAPI key size without a hashcat mode -- the self-describing
+        ``$office-open$`` line, which names the key size.
+        """
+        if self.digit is None:
+            return rc4legacy.unified_rc4_office_line(self.scheme, self.salt, self.key_bits, self.enc_verifier, self.enc_verifier_hash)
         if self.is_md5:
             return rc4legacy.rc4_md5_hash_line(self.digit, self.salt, self.enc_verifier, self.enc_verifier_hash)
         base = rc4legacy.rc4_cryptoapi_hash_line(self.digit, self.key_bits, self.salt, self.enc_verifier, self.enc_verifier_hash)
-        # 40-bit CryptoAPI additionally carries the second-block MITM field; hashcat
-        # 9800's "alternative format" (module_09800.c) accepts the six-token line.
+        # hashcat 9800's "alternative format" (module_09800.c) accepts the six-token line.
         return f"{base}*{self.second_block.hex()}" if self.second_block else base
 
     @property
@@ -312,8 +370,10 @@ class _Rc4Open:
         return HashScheme.OLDOFFICE_RC4_MD5 if self.is_md5 else HashScheme.OLDOFFICE_RC4_SHA1
 
     @property
-    def hashcat_mode(self) -> int:
-        """The hashcat ``-m`` mode for this scheme."""
+    def hashcat_mode(self) -> int | None:
+        """The hashcat ``-m`` mode for this scheme, or ``None`` when no mode handles the key size."""
+        if self.digit is None:
+            return None
         return 9700 if self.is_md5 else 9800
 
     def verify(self, password: str) -> bool:
@@ -396,12 +456,56 @@ def _bit(value: int, index: int) -> int:
     return (value >> index) & 1
 
 
+# --- Strict stream access for the Word / Excel paths ---------------------------
+
+
+def _read_stream_strict(ole: olefile.OleFileIO, path: str | list[str]) -> bytes | None:
+    """Read a whole stream, or return ``None`` only when the stream does not exist.
+
+    A stream that is listed but cannot be read in full means the container is
+    damaged, so that raises :class:`UnreadableFileError`. ``olefile`` hands back a
+    short buffer without complaint when a sector chain ends before the size the
+    directory entry declares, hence the explicit length check.
+    """
+    parts = [path] if isinstance(path, str) else path
+    actual = _resolve_stream(ole, parts)
+    if actual is None:
+        return None
+    label = "/".join(actual)
+    try:
+        declared = int(ole.get_size(actual))
+        with ole.openstream(actual) as stream:
+            data = cast("bytes", stream.read())
+    except _PARSE_ERRORS as exc:
+        msg = f"stream {label!r} cannot be read: {exc}"
+        raise UnreadableFileError(msg) from exc
+    if len(data) != declared:
+        msg = f"stream {label!r} is truncated: {len(data)} of {declared} bytes are present"
+        raise UnreadableFileError(msg)
+    return data
+
+
+def _require_stream(ole: olefile.OleFileIO, path: str | list[str]) -> bytes:
+    """Read a stream the format requires; a missing one makes the file unreadable."""
+    data = _read_stream_strict(ole, path)
+    if data is None:
+        label = path if isinstance(path, str) else "/".join(path)
+        msg = f"required stream {label!r} is missing"
+        raise UnreadableFileError(msg)
+    return data
+
+
 # --- FIB (Word) parsing ([MS-DOC] Section 2.5.1) -------------------------------
 
 
 @dataclass(frozen=True)
 class _FibInfo:
-    """The FibBase fields that drive Word gate detection ([MS-DOC] Section 2.5.2)."""
+    """The FibBase fields that drive Word gate detection ([MS-DOC] Section 2.5.2).
+
+    ``word6`` marks a Word 6.0/95 FIB. Its flag word and ``lKey`` are read from the
+    same offsets, but the document is a single stream (no Table stream) in a layout
+    [MS-DOC] does not specify.
+    """
 
     f_encrypted: int
     f_obfuscation: int
@@ -409,6 +513,7 @@ class _FibInfo:
     f_read_only: int
     f_write_reservation: int
     l_key: int
+    word6: bool = False
 
     @property
     def table_stream(self) -> str:
@@ -417,11 +522,15 @@ class _FibInfo:
 
 
 def _parse_fib(word_document: bytes) -> _FibInfo | None:
-    """Parse FibBase from the head of the ``WordDocument`` stream."""
+    """Parse FibBase from the head of the ``WordDocument`` stream.
+
+    Returns ``None`` when the stream is shorter than the clear FIB prefix or does
+    not open with a Word 97+ or Word 6.0/95 ``wIdent``.
+    """
     if len(word_document) < _FIB_LEN:
         return None
     w_ident = struct.unpack_from("<H", word_document, 0)[0]
-    if w_ident != _FIB_WIDENT:
+    if w_ident not in (_FIB_WIDENT, _FIB_WIDENT_WORD6):
         return None
     flags = struct.unpack_from("<H", word_document, _FIB_FLAGS_OFFSET)[0]
     l_key = struct.unpack_from("<I", word_document, _FIB_IKEY_OFFSET)[0]
@@ -432,7 +541,19 @@ def _parse_fib(word_document: bytes) -> _FibInfo | None:
         f_read_only=_bit(flags, _FIB_BIT_FREADONLY),
         f_write_reservation=_bit(flags, _FIB_BIT_FWRITERESERVATION),
         l_key=l_key,
+        word6=w_ident == _FIB_WIDENT_WORD6,
     )
+
+
+def _require_fib(ole: olefile.OleFileIO) -> tuple[bytes, _FibInfo]:
+    """Read the ``WordDocument`` stream and its FIB, or raise :class:`UnreadableFileError`."""
+    word_document = _require_stream(ole, _WORD_DOCUMENT)
+    fib = _parse_fib(word_document)
+    if fib is None:
+        w_ident = struct.unpack_from("<H", word_document, 0)[0] if len(word_document) >= _U16_LEN else 0
+        msg = f"WordDocument stream ({len(word_document)} bytes, wIdent 0x{w_ident:04X}) does not hold a Word 97+ or Word 6.0/95 FIB"
+        raise UnreadableFileError(msg)
+    return word_document, fib
 
 
 def _rc4_open_from_versioned(blob: bytes, md5_digit: int, second_block: bytes) -> _Rc4Open | None:
@@ -465,16 +586,18 @@ def _rc4_open_from_cryptoapi(blob: bytes, second_block: bytes) -> _Rc4Open | Non
 
     The blob starts at ``EncryptionVersionInfo``; the provided crypto parser owns
     the field layout ([MS-OFFCRYPTO] Section 2.3.5.1). A ``keySize`` of 0 means
-    40-bit per the spec.
+    40-bit per the spec. Returns ``None`` when the header cannot be parsed or
+    declares a key size outside the 40..128-bit, 8-bit-step range the spec allows.
     """
     try:
         info = rc4legacy.parse_rc4_cryptoapi_header(blob)
     except (ValueError, struct.error):
         return None
     key_bits = cast("int", info["key_size"]) or _KEY_BITS_40
-    # [MS-OFFCRYPTO] Section 2.3.5: digit 3 = 40-bit (zero-padded key),
-    # digit 4 = any size > 40-bit (key truncated to keyBits/8 bytes).
-    digit = _DIGIT_CAPI_40 if key_bits == _KEY_BITS_40 else _DIGIT_CAPI_128
+    if not _KEY_BITS_40 <= key_bits <= _KEY_BITS_128 or key_bits % _KEY_BITS_STEP:
+        return None
+    # Only 40 and 128 bits have a $oldoffice$ digit; 48, 56, ... have no hashcat mode.
+    digit = rc4legacy.rc4_cryptoapi_version_digit(key_bits)
     return _Rc4Open(
         scheme=Rc4Scheme.CRYPTOAPI,
         salt=cast("bytes", info["salt"]),
@@ -487,14 +610,26 @@ def _rc4_open_from_cryptoapi(blob: bytes, second_block: bytes) -> _Rc4Open | Non
 
 
 def _doc_open(ole: olefile.OleFileIO, fib: _FibInfo) -> _Rc4Open | None:
-    """Extract the Word document-open RC4 descriptor from the Table stream."""
-    if not fib.f_encrypted or fib.f_obfuscation:
-        return None  # unencrypted or XOR-obfuscated (handled elsewhere)
-    table = _read_stream(ole, fib.table_stream)
-    if table is None:
+    """Extract the Word document-open RC4 descriptor from the Table stream.
+
+    Returns ``None`` for an unencrypted document, for XOR obfuscation and for Word
+    6.0/95 (which predates RC4). No second-block token is attached: nothing in the
+    file says what plaintext lies at Table-stream offset 512, so the sixth token
+    could make hashcat reject the correct password.
+
+    Raises:
+        UnreadableFileError: If the document says it is RC4-encrypted but its Table
+            stream is missing or does not start with a readable encryption header.
+
+    """
+    if not fib.f_encrypted or fib.f_obfuscation or fib.word6:
         return None
-    second = table[_DOC_SECOND_BLOCK_OFFSET : _DOC_SECOND_BLOCK_OFFSET + _SECOND_BLOCK_LEN]
-    return _rc4_open_from_versioned(table, _DIGIT_MD5_DOC, second)
+    table = _require_stream(ole, fib.table_stream)
+    open_info = _rc4_open_from_versioned(table, _DIGIT_MD5_DOC, b"")
+    if open_info is None:
+        msg = f"the {fib.table_stream} stream of this encrypted document does not start with a readable RC4 encryption header"
+        raise UnreadableFileError(msg)
+    return open_info
 
 
 # --- Word Table-stream structures ([MS-DOC] Section 2.5.6 / 2.7.2 / 2.9.276) ---
@@ -531,42 +666,207 @@ def _fclcb_pair(word_document: bytes, index: int) -> tuple[int, int] | None:
     return int(fc), int(lcb)
 
 
+def _word6_fclcb_pair(word_document: bytes, index: int) -> tuple[int, int] | None:
+    """Return the ``(fc, lcb)`` pair at ``index`` of a Word 6.0/95 FIB, or ``None`` if out of range.
+
+    Word 6.0/95 stores its pairs at a fixed offset, in the order FibRgFcLcb97 later
+    kept, and the offsets point into the ``WordDocument`` stream itself.
+    """
+    pair = _FIB_WORD6_FCLCB_OFFSET + index * _FCLCB_PAIR_LEN
+    if len(word_document) < pair + _FCLCB_PAIR_LEN:
+        return None
+    fc, lcb = struct.unpack_from("<II", word_document, pair)
+    return int(fc), int(lcb)
+
+
 @dataclass(frozen=True)
 class _DopProtection:
-    """The restrict-editing state read from ``Dop.DopBase`` ([MS-DOC] Section 2.7.2)."""
+    """The restrict-editing state read from the ``Dop`` ([MS-DOC] Section 2.7.2 / 2.7.7).
+
+    ``flags2`` is the DopBase dword holding fLockAtn, fProtEnabled and fLockRev.
+    ``style_flags`` and ``mode`` are the two Dop2003 fields that carry formatting
+    restrictions and the Word 2003+ enforcement state; both are ``None`` when the
+    Dop is older than Dop2003. ``table_offset`` is where the Dop starts in the
+    stream that holds it.
+    """
 
     l_key_prot_doc: int
     flags2: int
-    table_offset: int  # byte offset of DopBase inside the Table stream
+    table_offset: int
+    style_flags: int | None = None
+    mode: int | None = None
+
+    def _style_bit(self, bit: int) -> bool:
+        """Whether Dop2003 flag ``bit`` is set (false when there is no Dop2003)."""
+        return self.style_flags is not None and bool(_bit(self.style_flags, bit))
+
+    @property
+    def enforced_mode(self) -> int | None:
+        """``iDocProtCur`` when ``fEnforceDocProt`` is set, else ``None``."""
+        if self.mode is None or not _bit(self.mode, _DOP2003_BIT_FENFORCEDOCPROT):
+            return None
+        return (self.mode >> _DOP2003_IDOCPROTCUR_SHIFT) & _DOP2003_IDOCPROTCUR_MASK
+
+    @property
+    def style_lock_enforced(self) -> bool:
+        """Whether formatting restrictions are enforced (``Dop2003.fStyleLockEnforced``)."""
+        return self._style_bit(_DOP2003_BIT_FSTYLELOCKENFORCED)
+
+    def _annotation_lock(self) -> str | None:
+        """Name the restriction ``fLockAtn`` / ``iDocProtCur`` 1 or 3 enforce, if any."""
+        mode = self.enforced_mode
+        # With fFakeLockAtn, fLockAtn only makes pre-2003 readers honour a style lock.
+        stands_in_for_style_lock = self._style_bit(_DOP2003_BIT_FFAKELOCKATN) and self.style_lock_enforced
+        locked = bool(_bit(self.flags2, _DOP_BIT_FLOCKATN)) and not stands_in_for_style_lock
+        if not locked and mode not in (_DOCPROT_COMMENTS, _DOCPROT_READ_ONLY):
+            return None
+        read_only = mode == _DOCPROT_READ_ONLY or (mode is None and self._style_bit(_DOP2003_BIT_FTREATLOCKATNASREADONLY))
+        return "read-only" if read_only else "comments only"
+
+    @property
+    def restrictions(self) -> list[str]:
+        """The restrictions that are enforced, in words; empty for an unprotected document.
+
+        A stored ``lKeyProtDoc`` alone restricts nothing: it only names the password
+        that lifts a restriction the flags enforce, and documents exist that carry
+        a verifier while no flag is set.
+        """
+        mode = self.enforced_mode
+        found: list[str] = []
+        if _bit(self.flags2, _DOP_BIT_FPROTENABLED) or mode == _DOCPROT_FORMS:
+            found.append("filling in forms only")
+        if _bit(self.flags2, _DOP_BIT_FLOCKREV) or mode == _DOCPROT_REVISIONS:
+            found.append("tracked changes only")
+        annotation = self._annotation_lock()
+        if annotation is not None:
+            found.append(annotation)
+        if self.style_lock_enforced:
+            found.append("formatting restrictions")
+        return found
 
     @property
     def protected(self) -> bool:
-        """Whether any restrict-editing lock (or the legacy verifier) is active."""
-        return self.l_key_prot_doc != 0 or any((self.flags2 >> bit) & 1 for bit in _DOP_PROTECTION_BITS)
+        """Whether any editing or formatting restriction is enforced."""
+        return bool(self.restrictions)
+
+
+def _dop_protection_at(stream: bytes, fc_dop: int, lcb_dop: int) -> _DopProtection | None:
+    """Read the protection fields of the ``Dop`` at ``stream[fc_dop : fc_dop + lcb_dop]``.
+
+    Returns ``None`` when the Dop is shorter than DopBase or does not fit the stream.
+    """
+    if lcb_dop < _DOP_BASE_LEN or fc_dop + lcb_dop > len(stream):
+        return None
+    flags2 = struct.unpack_from("<I", stream, fc_dop + _DOP_FLAGS2_OFFSET)[0]
+    l_key = struct.unpack_from("<I", stream, fc_dop + _DOP_LKEYPROTDOC_OFFSET)[0]
+    if lcb_dop < _DOP2003_LEN:
+        return _DopProtection(l_key_prot_doc=l_key, flags2=flags2, table_offset=fc_dop)
+    style_flags = struct.unpack_from("<I", stream, fc_dop + _DOP2003_FLAGS_OFFSET)[0]
+    return _DopProtection(l_key_prot_doc=l_key, flags2=flags2, table_offset=fc_dop, style_flags=style_flags, mode=stream[fc_dop + _DOP2003_MODE_OFFSET])
 
 
 def _parse_dop_protection(word_document: bytes, table: bytes) -> _DopProtection | None:
-    """Read ``DopBase.lKeyProtDoc`` and the fProt* flags from the Table-stream ``Dop``."""
+    """Read the restrict-editing state of a Word 97+ document from the Table-stream ``Dop``."""
     located = _fclcb_pair(word_document, _FCLCB_INDEX_DOP)
     if located is None:
         return None
-    fc_dop, lcb_dop = located
-    if lcb_dop < _DOP_LKEYPROTDOC_OFFSET + 4 or fc_dop + lcb_dop > len(table):
-        return None
-    flags2 = struct.unpack_from("<I", table, fc_dop + _DOP_FLAGS2_OFFSET)[0]
-    l_key = struct.unpack_from("<I", table, fc_dop + _DOP_LKEYPROTDOC_OFFSET)[0]
-    return _DopProtection(l_key_prot_doc=l_key, flags2=flags2, table_offset=fc_dop)
+    return _dop_protection_at(table, *located)
+
+
+def _require_dop(word_document: bytes, table: bytes) -> _DopProtection:
+    """Locate and read the ``Dop`` of a Word 97+ document, or raise :class:`UnreadableFileError`."""
+    dop = _parse_dop_protection(word_document, table)
+    if dop is None:
+        msg = "the document properties (Dop) cannot be located through FibRgFcLcb97.fcDop / lcbDop"
+        raise UnreadableFileError(msg)
+    return dop
 
 
 def _strip_dop_protection(table: bytes, dop: _DopProtection) -> bytes:
-    """Zero ``lKeyProtDoc`` and clear the fProt* bits in a copy of the Table stream."""
+    """Return a copy of the stream holding the ``Dop`` with every restriction switched off.
+
+    Zeroes all four bytes of ``lKeyProtDoc``, clears fLockAtn / fProtEnabled / fLockRev
+    and, in a Dop2003, clears fStyleLockEnforced, fFakeLockAtn and fEnforceDocProt.
+    fRevMarking is left alone: it is the change-tracking switch, not a restriction.
+    The fields that only select what a restriction would cover (fStyleLock,
+    fTreatLockAtnAsReadOnly, iDocProtCur) are kept too; on their own they enforce
+    nothing.
+    """
     data = bytearray(table)
     struct.pack_into("<I", data, dop.table_offset + _DOP_LKEYPROTDOC_OFFSET, 0)
     flags2 = dop.flags2
     for bit in _DOP_PROTECTION_BITS:
         flags2 &= ~(1 << bit)
     struct.pack_into("<I", data, dop.table_offset + _DOP_FLAGS2_OFFSET, flags2)
+    if dop.style_flags is not None and dop.mode is not None:
+        style_flags = dop.style_flags & ~(1 << _DOP2003_BIT_FSTYLELOCKENFORCED) & ~(1 << _DOP2003_BIT_FFAKELOCKATN)
+        struct.pack_into("<I", data, dop.table_offset + _DOP2003_FLAGS_OFFSET, style_flags)
+        data[dop.table_offset + _DOP2003_MODE_OFFSET] = dop.mode & ~(1 << _DOP2003_BIT_FENFORCEDOCPROT)
     return bytes(data)
+
+
+def _doc_restrict_gate(dop: _DopProtection, *, word6: bool = False) -> Gate:
+    """Build the restrict-editing gate for an enforced ``Dop`` protection."""
+    what = ", ".join(dop.restrictions)
+    verifier = f"lKeyProtDoc=0x{dop.l_key_prot_doc:08x} (32-bit password verifier)" if dop.l_key_prot_doc else "no password (lKeyProtDoc=0)"
+    if word6:
+        return Gate(gate=GateType.RESTRICT_EDIT, recovery=RecoveryClass.STRIP, where="WordDocument stream Dop (Word 6.0/95 DopBase)", note=f"{what}; {verifier} -- {_WORD6_REPORT_ONLY}")
+    note = f"{what}; {verifier} -- clear the lock flags and the verifier (the body is never encrypted)"
+    return Gate(gate=GateType.RESTRICT_EDIT, recovery=RecoveryClass.STRIP, where="Table stream Dop: DopBase.lKeyProtDoc + fLockAtn/fProtEnabled/fLockRev, Dop2003 enforcement bits", note=note)
+
+
+_WORD6_REPORT_ONLY: Final = "Word 6.0/95 document: this protection is reported but removing it is not handled"
+_WORD6_ENCRYPTED: Final = "Word 6.0/95 XOR obfuscation is not handled: the document cannot be decoded"
+_DOC_OPEN_PROTECTED: Final = "the document has a password to open (encryption or XOR obfuscation), which bypass cannot remove -- decrypt it with the password first"
+
+
+def _doc_obfuscation_gate(fib: _FibInfo) -> Gate | None:
+    """Build the Open gate of a Word document that is encrypted but not with RC4, or ``None``."""
+    if not fib.f_encrypted:
+        return None
+    if fib.word6:
+        note = f"encrypted in a format this toolkit does not handle: Word 6.0/95 XOR obfuscation (lKey=0x{fib.l_key:08x})"
+        return Gate(gate=GateType.OPEN, recovery=RecoveryClass.CRACK, where="WordDocument FibBase (Word 6.0/95, fEncrypted=1)", note=note)
+    if fib.f_obfuscation:
+        return Gate(gate=GateType.OPEN, recovery=RecoveryClass.DECODE, where="WordDocument FibBase (fObfuscation=1); lKey verifier", note="keyless XOR scramble -- rebuild the array, or COLLIDE the 32-bit verifier")
+    return None
+
+
+def _word6_protection_gates(word_document: bytes, fib: _FibInfo) -> list[Gate]:
+    """Report the protection of an unencrypted Word 6.0/95 document.
+
+    The FibBase flag word and the Dop -- a bare 84-byte DopBase inside the
+    ``WordDocument`` stream -- use the bit positions Word 97 kept, so the state can
+    be read. Nothing else about this layout is handled.
+
+    Raises:
+        UnreadableFileError: If the Dop cannot be located through the FIB.
+
+    """
+    gates: list[Gate] = []
+    if fib.f_write_reservation:
+        gates.append(Gate(gate=GateType.MODIFY, recovery=RecoveryClass.STRIP, where="WordDocument FibBase.fWriteReservation (Word 6.0/95)", note=f"write-reservation password set -- {_WORD6_REPORT_ONLY}"))
+    located = _word6_fclcb_pair(word_document, _FCLCB_INDEX_DOP)
+    dop = None if located is None else _dop_protection_at(word_document, *located)
+    if dop is None:
+        msg = "the document properties (Dop) of this Word 6.0/95 document cannot be located through the FIB"
+        raise UnreadableFileError(msg)
+    if dop.protected:
+        gates.append(_doc_restrict_gate(dop, word6=True))
+    return gates
+
+
+def _doc_xor_match(password: str, l_key: int) -> bytes | None:
+    """Return the single-byte form of ``password`` whose Method 2 verifier equals ``lKey``.
+
+    [MS-OFFCRYPTO] Section 2.3.7.4 makes a reader try both the low-byte reduction
+    and the ANSI code-page conversion, each truncated to 15 bytes, and accept the
+    password when either matches. Returns ``None`` when none does.
+    """
+    for candidate in xor.word_password_candidates(password):
+        if xor.password_verifier_method2(candidate) == l_key:
+            return candidate
+    return None
 
 
 def _sttbf_assoc_string(word_document: bytes, table: bytes, index: int) -> str | None:
@@ -609,7 +909,15 @@ def _sttb_entry(blob: bytes, count: int, index: int) -> str | None:
 
 
 def _iter_biff(data: bytes) -> list[tuple[int, int, int]]:
-    """Return ``(record_type, data_offset, size)`` for every BIFF record in ``data``."""
+    """Return ``(record_type, data_offset, size)`` for every BIFF record in ``data``.
+
+    Fewer than four trailing bytes are stream padding and are ignored.
+
+    Raises:
+        UnreadableFileError: If a record declares more bytes than the stream still
+            holds, which means the stream is truncated or damaged.
+
+    """
     records: list[tuple[int, int, int]] = []
     pos = 0
     length = len(data)
@@ -617,7 +925,8 @@ def _iter_biff(data: bytes) -> list[tuple[int, int, int]]:
         rt, size = struct.unpack_from("<HH", data, pos)
         body = pos + 4
         if body + size > length:
-            break
+            msg = f"BIFF record 0x{rt:04X} at offset {pos} declares {size} bytes but only {length - body} remain in the stream"
+            raise UnreadableFileError(msg)
         records.append((rt, body, size))
         pos = body + size
     return records
@@ -631,37 +940,209 @@ def _find_filepass(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def _xls_open(workbook: bytes) -> _Rc4Open | None:
-    """Extract the Excel RC4 document-open descriptor from the Workbook stream.
+def _biff_version(workbook: bytes) -> int:
+    """Return ``BOF.vers`` of the record that opens the stream ([MS-XLS] Section 2.4.21).
 
-    Returns ``None`` for the XOR scheme (keyless) and for unencrypted workbooks;
-    those are surfaced separately by the gate enumerator.
+    Raises:
+        UnreadableFileError: If the stream does not start with a BOF record.
+
+    """
+    if len(workbook) >= 4 + _BOF_MIN_LEN:
+        rt, size = struct.unpack_from("<HH", workbook, 0)
+        if rt == _RT_BOF and size >= _BOF_MIN_LEN:
+            return int(struct.unpack_from("<H", workbook, 4)[0])
+    msg = "the workbook stream does not start with a BOF record"
+    raise UnreadableFileError(msg)
+
+
+@dataclass(frozen=True)
+class _FilePass:
+    """A decoded FilePass record ([MS-XLS] Section 2.4.117).
+
+    ``open_info`` is set for RC4; otherwise the record is XOR obfuscation and
+    ``key`` / ``verifier`` are its two words. ``pre_biff8`` marks the Excel 5.0/95
+    form of the record, which has no ``wEncryptionType`` word. [MS-XLS] does not
+    specify that format and this handler does not decode it.
+    """
+
+    key: int = 0
+    verifier: int = 0
+    open_info: _Rc4Open | None = None
+    pre_biff8: bool = False
+
+
+def _biff8_filepass(body: bytes) -> _FilePass:
+    """Decode a BIFF8 FilePass body: ``wEncryptionType`` then XORObfuscation or an RC4 header."""
+    kind = struct.unpack_from("<H", body, 0)[0] if len(body) >= _U16_LEN else None
+    if kind == _FILEPASS_XOR and len(body) >= _XOR_FILEPASS_LEN:
+        key, verifier = struct.unpack_from("<HH", body, _XLS_XORKEY_OFFSET)
+        return _FilePass(key=int(key), verifier=int(verifier))
+    if kind == _FILEPASS_RC4:
+        # No second-block token: nothing in the file says what plaintext lies at
+        # Workbook offset 1024, and a FORMAT or FONT record there (number-format
+        # text, no zero bytes) makes hashcat reject the correct password.
+        open_info = _rc4_open_from_versioned(body[_U16_LEN:], _DIGIT_MD5_XLS, b"")
+        if open_info is not None:
+            return _FilePass(open_info=open_info)
+    msg = f"the FilePass record ({len(body)} bytes) does not hold a readable XOR or RC4 encryption header"
+    raise UnreadableFileError(msg)
+
+
+def _xls_filepass(workbook: bytes) -> _FilePass | None:
+    """Decode the workbook's FilePass record, or return ``None`` when there is none.
+
+    The record layout depends on the BIFF version in the opening BOF: BIFF8 starts
+    with ``wEncryptionType``; Excel 5.0/95 stores just the XOR key and verifier.
+
+    Raises:
+        UnreadableFileError: If the stream or the FilePass record cannot be parsed.
+
     """
     located = _find_filepass(workbook)
     if located is None:
         return None
     offset, size = located
-    data = workbook[offset : offset + size]
-    if len(data) < _U16_LEN:
-        return None
-    w_encryption_type = struct.unpack_from("<H", data, 0)[0]
-    if w_encryption_type != _FILEPASS_RC4:
-        return None  # XOR obfuscation (0x0000) -- not a keyed scheme
-    second = workbook[_XLS_SECOND_BLOCK_OFFSET : _XLS_SECOND_BLOCK_OFFSET + _SECOND_BLOCK_LEN]
-    return _rc4_open_from_versioned(data[2:], _DIGIT_MD5_XLS, second)
+    body = workbook[offset : offset + size]
+    version = _biff_version(workbook)
+    if version == _BOF_VERS_BIFF8:
+        return _biff8_filepass(body)
+    if version != _BOF_VERS_BIFF5 or size < _LEGACY_FILEPASS_LEN:
+        msg = f"the FilePass record ({size} bytes) of a stream with BOF.vers 0x{version:04X} is in no known layout"
+        raise UnreadableFileError(msg)
+    key, verifier = struct.unpack_from("<HH", body, 0)
+    return _FilePass(key=int(key), verifier=int(verifier), pre_biff8=True)
 
 
-def _xls_xor_verifier(workbook: bytes) -> tuple[int, int] | None:
-    """Return the ``(key, verifier)`` of an XOR-obfuscated Workbook, or ``None``."""
-    located = _find_filepass(workbook)
-    if located is None:
+def _xls_open(workbook: bytes) -> _Rc4Open | None:
+    """Extract the Excel RC4 document-open descriptor from the Workbook stream.
+
+    Returns ``None`` for XOR obfuscation (keyless) and for unencrypted workbooks;
+    those are surfaced separately by the gate enumerator.
+    """
+    filepass = _xls_filepass(workbook)
+    return None if filepass is None else filepass.open_info
+
+
+def _require_workbook(ole: olefile.OleFileIO) -> tuple[str, bytes]:
+    """Read the ``Workbook`` (BIFF8) or ``Book`` (Excel 5.0/95) stream, with its actual name.
+
+    Raises:
+        UnreadableFileError: If neither stream exists or the one present cannot be read.
+
+    """
+    for name in _WORKBOOK_STREAMS:
+        actual = _resolve_stream(ole, [name])
+        if actual is not None:
+            return actual[0], _require_stream(ole, actual)
+    msg = "neither a Workbook nor a Book stream is present"
+    raise UnreadableFileError(msg)
+
+
+def _xls_encrypted_stream_paths(ole: olefile.OleFileIO, workbook_name: str) -> list[list[str]]:
+    """Paths of every BIFF stream that [MS-XLS] Section 2.2.10 obfuscates or encrypts.
+
+    That is the workbook stream, the shared-workbook ``Revision Log`` and each
+    PivotCache stream inside the ``_SX_DB_CUR`` storage. All of them consist of BIFF
+    records and follow the same rules: record headers and the exempt records stay
+    in the clear and the RC4 block counter restarts at zero in every stream.
+    """
+    paths = [[workbook_name]]
+    for entry in ole.listdir(streams=True, storages=False):
+        lowered = [str(part).lower() for part in entry]
+        if lowered == [_REVISION_STREAM.lower()] or (len(lowered) > 1 and lowered[:-1] == [_PIVOT_CACHE_STORAGE.lower()]):
+            paths.append([str(part) for part in entry])
+    return paths
+
+
+@dataclass(frozen=True)
+class _BiffCipher:
+    """What it takes to read the encrypted BIFF streams of one workbook.
+
+    Either an RC4 descriptor together with a password that verified against it, or
+    the 16-byte XOR obfuscation array.
+    """
+
+    xor_array: bytes = b""
+    password: str = ""
+    open_info: _Rc4Open | None = None
+
+    def decode(self, stream: bytes) -> bytes:
+        """Return one BIFF stream in plaintext, with any FilePass record blanked."""
+        if self.open_info is not None:
+            return _decrypt_xls_workbook(self.password, self.open_info, stream)
+        return _decode_xls_xor(stream, self.xor_array)
+
+
+def _decode_xls_streams(ole: olefile.OleFileIO, workbook_name: str, cipher: _BiffCipher) -> dict[str, bytes]:
+    """Decode every encrypted BIFF stream of a workbook; the keys are stream paths."""
+    return {"/".join(path): cipher.decode(_require_stream(ole, path)) for path in _xls_encrypted_stream_paths(ole, workbook_name)}
+
+
+def _xls_xor_match(password: str, key: int, verifier: int) -> bytes | None:
+    """Return the single-byte form of ``password`` that reproduces the stored XorKey and verifier.
+
+    [MS-XLS] Section 2.2.9 has Excel convert the password to the ANSI code page of
+    the writing system and keep 15 bytes, so every code-page reduction is tried.
+    Returns ``None`` when no reduction matches both 16-bit values.
+    """
+    for candidate in xor.excel_password_candidates(password):
+        if xor.create_xor_key_method1(candidate) == key and xor.password_verifier_method1(candidate) == verifier:
+            return candidate
+    return None
+
+
+def _xls_xor_cipher(filepass: _FilePass, password: str) -> _BiffCipher:
+    """Build the XOR cipher for a password, trying the built-in default passwords too.
+
+    Raises:
+        WrongPasswordError: If no candidate reproduces the stored key and verifier.
+
+    """
+    for candidate in _default_candidates(_LegacyApp.XLS, password):
+        reduced = _xls_xor_match(candidate, filepass.key, filepass.verifier)
+        if reduced is not None:
+            return _BiffCipher(xor_array=xor.create_xor_array_method1(reduced))
+    msg = "incorrect password: no candidate matched the XOR verifier"
+    raise WrongPasswordError(msg)
+
+
+def _xls_keyless_cipher(workbook: bytes, filepass: _FilePass) -> _BiffCipher | None:
+    """Find a way into an encrypted workbook that needs no password from the user.
+
+    XOR obfuscation: the array is rebuilt from the stored XorKey, the fixed PadArray
+    and known-plaintext Globals records, and accepted only on a full 32-bit
+    key-plus-verifier match. RC4: the fixed password Excel applies on its own when a
+    workbook is protected but has no password to open. Returns ``None`` when neither
+    works, and always for the Excel 5.0/95 FilePass.
+    """
+    if filepass.pre_biff8:
         return None
-    offset, size = located
-    data = workbook[offset : offset + size]
-    if len(data) < _XOR_FILEPASS_LEN or struct.unpack_from("<H", data, 0)[0] != _FILEPASS_XOR:
+    if filepass.open_info is not None:
+        if filepass.open_info.verify(DEFAULT_PASSWORD_EXCEL):
+            return _BiffCipher(password=DEFAULT_PASSWORD_EXCEL, open_info=filepass.open_info)
         return None
-    key, verifier = struct.unpack_from("<HH", data, 2)
-    return int(key), int(verifier)
+    password = xor.reconstruct_password(filepass.key, filepass.verifier, _xls_xor_known_array(workbook))
+    return None if password is None else _BiffCipher(xor_array=xor.create_xor_array_method1(password))
+
+
+def _xls_plain_workbook(workbook: bytes) -> bytes | None:
+    """Return the workbook stream with readable record bodies, or ``None`` if that takes a password."""
+    filepass = _xls_filepass(workbook)
+    if filepass is None:
+        return workbook
+    cipher = _xls_keyless_cipher(workbook, filepass)
+    return None if cipher is None else cipher.decode(workbook)
+
+
+def _xls_obfuscation_gate(workbook: bytes) -> Gate | None:
+    """Build the Open gate of a workbook whose FilePass is not RC4, or ``None`` if it has no such FilePass."""
+    filepass = _xls_filepass(workbook)
+    if filepass is None or filepass.open_info is not None:
+        return None
+    if filepass.pre_biff8:
+        note = f"encrypted in a format this toolkit does not handle: Excel 5.0/95 XOR obfuscation (FilePass key=0x{filepass.key:04x}, verifier=0x{filepass.verifier:04x})"
+        return Gate(gate=GateType.OPEN, recovery=RecoveryClass.CRACK, where="Book stream FilePass record (Excel 5.0/95, no wEncryptionType)", note=note)
+    return Gate(gate=GateType.OPEN, recovery=RecoveryClass.DECODE, where="Workbook FilePass record (XOR obfuscation)", note="keyless scramble -- rebuild the 16-byte array from known plaintext, or COLLIDE the 16-bit verifier")
 
 
 # --- Legacy XOR obfuscation decode ([MS-OFFCRYPTO] Section 2.3.7.3, xor-obfuscation.md) ---
@@ -729,6 +1210,9 @@ def _decode_xls_xor(workbook: bytes, xor_array: bytes) -> bytes:
         body = workbook[offset : offset + size]
         if rt == _RT_BOUNDSHEET8:
             keep = _BOUNDSHEET8_PLAINTEXT_PREFIX
+            if size < keep:
+                msg = f"BoundSheet8 record at offset {offset - 4} is {size} bytes, shorter than its lbPlyPos field"
+                raise UnreadableFileError(msg)
             out[offset + keep : offset + size] = xor.xor_decode_method1(body[keep:], xor_array, seed + keep)
         else:
             out[offset : offset + size] = xor.xor_decode_method1(body, xor_array, seed)
@@ -745,117 +1229,210 @@ def _neutralize_filepass(out: bytearray, located: tuple[int, int]) -> None:
     out[body_offset : body_offset + size] = bytes(size)
 
 
-# --- Legacy 16-bit protection verifiers ([MS-XLS] Section 2.2.9 / xor-obfuscation.md) ---
+# --- Workbook, sheet and range protection ([MS-XLS] Section 2.2.9, 2.4.207 et al.) ---
 
-# The wPassword hash sits at a different offset per record. Every value is a 16-bit
-# CreatePasswordVerifier_Method1 output ([MS-OFFCRYPTO] Section 2.3.7.1) -- collidable.
-_XLS_FILESHARING_VERIFIER_OFFSET: Final = 2  # wResPass sits at body+2 in FileSharing
+# Every password here is a 16-bit CreatePasswordVerifier_Method1 output
+# ([MS-OFFCRYPTO] Section 2.3.7.1) -- collidable. Whether something is protected is
+# stated by the flag records (Protect, WinProtect, Prot4Rev, WriteProtect), not by
+# the verifier: protection without a password has a verifier of zero.
+_XLS_FILESHARING_VERIFIER_OFFSET: Final = 2  # wResPass sits at body+2 in FileSharing, after fReadOnlyRec
+
+
+@dataclass
+class _Substream:
+    """The protection records of one BIFF substream (a BOF record up to its EOF).
+
+    ``records`` maps a record type to the ``(body offset, size)`` of its first
+    occurrence; ``feats`` lists every Feat record of the substream.
+    """
+
+    dt: int
+    index: int
+    records: dict[int, tuple[int, int]]
+    feats: list[tuple[int, int]]
+
+    def word(self, data: bytes, rt: int, at: int = 0) -> int:
+        """Return the 16-bit field at body offset ``at`` of record ``rt``; 0 when the record is absent."""
+        located = self.records.get(rt)
+        if located is None:
+            return 0
+        offset, size = located
+        if size < at + _U16_LEN:
+            msg = f"BIFF record 0x{rt:04X} at offset {offset - 4} is {size} bytes, too short for the field at +{at}"
+            raise UnreadableFileError(msg)
+        return int(struct.unpack_from("<H", data, offset + at)[0])
+
+    def runs(self, *record_types: int) -> tuple[tuple[int, int], ...]:
+        """The ``(body offset, size)`` of each listed record that is present."""
+        return tuple(self.records[rt] for rt in record_types if rt in self.records)
+
+
+def _biff_substreams(data: bytes) -> list[_Substream]:
+    """Collect the protection records of every substream, in stream order.
+
+    A stack follows the BOF/EOF nesting: an embedded chart is a complete substream
+    inside its worksheet, and the worksheet's Feat records come after it.
+    """
+    found: list[_Substream] = []
+    open_substreams: list[_Substream] = []
+    for rt, offset, size in _iter_biff(data):
+        if rt == _RT_BOF:
+            if size < _BOF_MIN_LEN:
+                msg = f"BOF record at offset {offset - 4} is {size} bytes, too short to name its substream type"
+                raise UnreadableFileError(msg)
+            dt = int(struct.unpack_from("<H", data, offset + _BOF_DT_OFFSET)[0])
+            open_substreams.append(_Substream(dt=dt, index=len(found), records={}, feats=[]))
+            found.append(open_substreams[-1])
+        elif rt == _RT_EOF:
+            if open_substreams:
+                open_substreams.pop()
+        elif open_substreams and rt == _RT_FEAT:
+            open_substreams[-1].feats.append((offset, size))
+        elif open_substreams and rt in _PROTECTION_RECORDS:
+            open_substreams[-1].records.setdefault(rt, (offset, size))
+    return found
 
 
 @dataclass(frozen=True)
 class _XlsProtection:
-    """One readable 16-bit protection verifier and the gate it drives."""
+    """One enforced protection of a workbook, and what a strip has to change.
+
+    ``verifier`` is the 16-bit password verifier, 0 when the protection has no
+    password. ``clear`` lists the ``(offset, size)`` byte runs a strip zeroes;
+    ``drop`` lists body offsets of records a strip neutralises by zeroing their
+    record type (used for records whose mere presence is the protection).
+    """
 
     gate: GateType
     verifier: int
     where: str
-    record_type: int
-    verifier_offset: int
+    detail: str
+    clear: tuple[tuple[int, int], ...]
+    drop: tuple[int, ...] = ()
 
 
-def _xls_protection_records(workbook: bytes) -> list[_XlsProtection]:
-    """Enumerate every readable 16-bit protection verifier in a plaintext Workbook.
+def _write_reservation(data: bytes, sub: _Substream) -> _XlsProtection | None:
+    """Build the modify-password protection from WriteProtect / FileSharing, if the file has one.
 
-    Walks the BIFF record chain, tracking the enclosing substream via ``BOF.dt`` so a
-    ``Password`` record (0x13) is routed to protect-WORKBOOK when it sits in the globals
-    substream (``dt=0x0005``) and to protect-SHEET otherwise ([MS-XLS] Section 2.4.191 /
-    excel.md). Also surfaces FileSharing (write-reservation), Prot4RevPass (shared
-    revisions) and FeatProtection (allow-edit-ranges). Records whose verifier is 0 are
-    skipped -- a zero hash means "protected, no password" and there is nothing to crack.
+    ``FileSharing.fReadOnlyRec`` alone is only the "read-only recommended" prompt:
+    it carries no password and is neither reported nor changed. A strip zeroes
+    ``wResPass`` and the user name after it (leaving the ``iNoResPass`` = 0 the
+    record must then hold) and neutralises the WriteProtect record, whose presence
+    is what marks the file write-protected.
     """
+    verifier = sub.word(data, _RT_FILESHARING, _XLS_FILESHARING_VERIFIER_OFFSET)
+    marker = sub.records.get(_RT_WRITEPROTECT)
+    if not verifier and marker is None:
+        return None
+    clear: tuple[tuple[int, int], ...] = ()
+    sharing = sub.records.get(_RT_FILESHARING)
+    if sharing is not None:
+        clear = ((sharing[0] + _XLS_FILESHARING_VERIFIER_OFFSET, sharing[1] - _XLS_FILESHARING_VERIFIER_OFFSET),)
+    drop = () if marker is None else (marker[0],)
+    return _XlsProtection(GateType.MODIFY, verifier, "Globals substream: WriteProtect / FileSharing records (wResPass)", "write reservation (password to modify)", clear, drop)
+
+
+def _workbook_protection(data: bytes, sub: _Substream) -> list[_XlsProtection]:
+    """Protections declared in the Globals substream ([MS-XLS] Section 2.1.7.20.3, PROTECTION rule)."""
     found: list[_XlsProtection] = []
-    dt: int | None = None
-    for rt, offset, size in _iter_biff(workbook):
-        if rt == _RT_BOF and size >= _BOF_DT_OFFSET + _U16_LEN:
-            dt = int(struct.unpack_from("<H", workbook, offset + _BOF_DT_OFFSET)[0])
-            continue
-        record = _xls_protection_from_record(workbook, rt, offset, size, dt)
-        if record is not None:
-            found.append(record)
+    locked = [name for name, rt in (("structure", _RT_PROTECT), ("windows", _RT_WINPROTECT)) if sub.word(data, rt)]
+    if locked:
+        clear = sub.runs(_RT_PROTECT, _RT_WINPROTECT, _RT_PASSWORD)
+        found.append(_XlsProtection(GateType.PROTECT_WORKBOOK, sub.word(data, _RT_PASSWORD), "Globals substream: Protect / WinProtect / Password records", f"workbook {' and '.join(locked)} locked", clear))
+    if sub.word(data, _RT_PROT4REV):
+        clear = sub.runs(_RT_PROT4REV, _RT_PROT4REVPASS)
+        found.append(_XlsProtection(GateType.SHARED_REVISIONS, sub.word(data, _RT_PROT4REVPASS), "Globals substream: Prot4Rev / Prot4RevPass records", "shared-workbook change history locked", clear))
+    write_reservation = _write_reservation(data, sub)
+    if write_reservation is not None:
+        found.append(write_reservation)
     return found
 
 
-def _parse_feat_protection(workbook: bytes, offset: int, size: int, rt: int) -> _XlsProtection | None:
-    """Navigate the Feat record structure to extract the FeatProtection wPassword.
+def _feat_protection_password(data: bytes, offset: int, size: int) -> tuple[int, int] | None:
+    """Locate ``FeatProtection.wPassword`` in a Feat record ([MS-XLS] Section 2.4.111 / 2.5.124).
 
-    A Feat record (rt=0x0867, [MS-XLS] Section 2.4.99) wraps per-feature data inside
-    a variable-length header: isf(2) + reserved1(1) + reserved2(4) + cRef(2) followed
-    by cRef Ref8 entries (8 bytes each), then cbFeatData(4) + reserved3(2), and finally
-    the type-specific rgbFeat payload. For ISFPROTECTION (isf=2), rgbFeat is a
-    FeatProtection struct: fSD(4) + wPassword(2) ([MS-XLS] Section 2.5.124). Returns
-    ``None`` when the record is not a protection Feat, is truncated, or has no password.
+    After the 12-byte FrtHeader a Feat holds isf(2), reserved1(1), reserved2(4),
+    cref(2), cbFeatData(4), reserved3(2) and ``cref`` Ref8U ranges of 8 bytes. For
+    ISFPROTECTION the FeatProtection follows: fSD(4), wPassword(4), stTitle and an
+    optional security descriptor. Returns ``(stream offset of wPassword, value)``,
+    or ``None`` for a Feat of another shared-feature type.
+
+    Raises:
+        UnreadableFileError: If the record ends before the fields it declares.
+
     """
-    data = workbook[offset : offset + size]
-    if len(data) < _FEAT_HEADER_FIXED:
+    base = offset + _FRT_HEADER_LEN
+    end = offset + size
+    if base + _FEAT_FIXED_LEN > end:
+        msg = f"Feat record at offset {offset - 4} is {size} bytes, too short for its fixed fields"
+        raise UnreadableFileError(msg)
+    if struct.unpack_from("<H", data, base)[0] != _FEAT_ISF_PROTECTION:
         return None
-    isf = struct.unpack_from("<H", data, 0)[0]
-    if isf != _FEAT_ISF_PROTECTION:
-        return None
-    c_ref = struct.unpack_from("<H", data, 7)[0]
-    refs_end = _FEAT_HEADER_FIXED + c_ref * _FEAT_REF8_SIZE
-    payload_start = refs_end + _FEAT_CBFEATDATA_SIZE + _FEAT_RESERVED3_SIZE
-    wpassword_offset = payload_start + _FEAT_FSD_SIZE
-    if wpassword_offset + _U16_LEN > len(data):
-        return None
-    verifier = struct.unpack_from("<H", data, wpassword_offset)[0]
-    if not verifier:
-        return None
-    return _XlsProtection(GateType.ALLOW_EDIT_RANGES, verifier, f"Feat/FeatProtection record (rt=0x867, isf=2, wPassword at body+0x{wpassword_offset:02X})", rt, wpassword_offset)
+    cref = struct.unpack_from("<H", data, base + _FEAT_CREF_OFFSET)[0]
+    at = base + _FEAT_FIXED_LEN + cref * _FEAT_REF8_SIZE + _FEAT_FSD_SIZE
+    if at + _FEAT_WPASSWORD_SIZE > end:
+        msg = f"Feat record at offset {offset - 4} declares {cref} ranges but ends before FeatProtection.wPassword"
+        raise UnreadableFileError(msg)
+    return at, int(struct.unpack_from("<I", data, at)[0])
 
 
-def _xls_protection_from_record(workbook: bytes, rt: int, offset: int, size: int, dt: int | None) -> _XlsProtection | None:
-    """Route a BIFF record to the appropriate protection verifier parser, or ``None``."""
-    if rt == _RT_PASSWORD and size >= _U16_LEN:
-        verifier = struct.unpack_from("<H", workbook, offset)[0]
-        in_globals = dt == _BOF_DT_GLOBALS
-        gate = GateType.PROTECT_WORKBOOK if in_globals else GateType.PROTECT_SHEET
-        where = "Password record (rt=0x13) in the " + ("globals substream" if in_globals else "worksheet substream")
-        return _XlsProtection(gate, verifier, where, rt, 0) if verifier else None
-    if rt == _RT_FILESHARING and size >= _XLS_FILESHARING_VERIFIER_OFFSET + _U16_LEN:
-        verifier = struct.unpack_from("<H", workbook, offset + _XLS_FILESHARING_VERIFIER_OFFSET)[0]
-        return _XlsProtection(GateType.MODIFY, verifier, "FileSharing record (rt=0x5B, wResPass)", rt, _XLS_FILESHARING_VERIFIER_OFFSET) if verifier else None
-    if rt == _RT_PROT4REVPASS and size >= _U16_LEN:
-        verifier = struct.unpack_from("<H", workbook, offset)[0]
-        return _XlsProtection(GateType.SHARED_REVISIONS, verifier, "Prot4RevPass record (rt=0x1BC)", rt, 0) if verifier else None
-    if rt == _RT_FEAT:
-        return _parse_feat_protection(workbook, offset, size, rt)
-    return None
+def _sheet_protection(data: bytes, sub: _Substream) -> list[_XlsProtection]:
+    """Protections declared in one sheet substream: the sheet lock and its range passwords."""
+    where = f"sheet substream {sub.index} (BOF.dt=0x{sub.dt:04X})"
+    found: list[_XlsProtection] = []
+    if sub.word(data, _RT_PROTECT):
+        locked = ["contents", *(name for name, rt in (("objects", _RT_OBJPROTECT), ("scenarios", _RT_SCENPROTECT)) if sub.word(data, rt))]
+        clear = sub.runs(_RT_PROTECT, _RT_OBJPROTECT, _RT_SCENPROTECT, _RT_PASSWORD)
+        found.append(_XlsProtection(GateType.PROTECT_SHEET, sub.word(data, _RT_PASSWORD), f"{where}: Protect / ObjProtect / ScenarioProtect / Password records", f"sheet {', '.join(locked)} locked", clear))
+    for offset, size in sub.feats:
+        located = _feat_protection_password(data, offset, size)
+        if located is not None and located[1]:
+            clear = ((located[0], _FEAT_WPASSWORD_SIZE),)
+            found.append(_XlsProtection(GateType.ALLOW_EDIT_RANGES, located[1], f"{where}: Feat record (rt=0x868, ISFPROTECTION) FeatProtection.wPassword", "range that unlocks with its own password", clear))
+    return found
 
 
-def _strip_xls_verifiers(workbook: bytes) -> bytes | None:
-    """Zero every readable 16-bit protection verifier, or ``None`` if there were none.
+def _xls_protection_records(workbook: bytes) -> list[_XlsProtection]:
+    """Enumerate every enforced protection in a plaintext workbook stream.
 
-    Overwrites each ``wPassword``/``wResPass`` hash with 0 (an empty password), a
-    same-size edit that leaves the record framing intact so the Workbook stream can be
-    written back in place. This lifts sheet/workbook/range/write-reservation protection
-    without cracking ([MS-XLS] Section 2.2.9).
+    Walks the BIFF substreams: the Globals substream (``BOF.dt=0x0005``) carries the
+    workbook lock, the shared-revisions lock and the write reservation; every other
+    substream is a sheet and carries the sheet lock and the allow-edit ranges. A
+    verifier left behind without its lock flag protects nothing and is not listed.
     """
+    found: list[_XlsProtection] = []
+    for sub in _biff_substreams(workbook):
+        found.extend(_workbook_protection(workbook, sub) if sub.dt == _BOF_DT_GLOBALS else _sheet_protection(workbook, sub))
+    return found
+
+
+def _strip_xls_protection(workbook: bytes) -> bytes | None:
+    """Switch off every enforced protection, or return ``None`` if there is none.
+
+    All edits keep the stream length and the record framing, so the stream can be
+    written back in place: lock flags and verifiers are zeroed (zero is "not
+    locked" / "no password" in each of these records) and a WriteProtect record is
+    neutralised by zeroing its record type.
+    """
+    records = _xls_protection_records(workbook)
+    if not records:
+        return None
     data = bytearray(workbook)
-    changed = False
-    dt: int | None = None
-    for rt, offset, size in _iter_biff(workbook):
-        if rt == _RT_BOF and size >= _BOF_DT_OFFSET + _U16_LEN:
-            dt = int(struct.unpack_from("<H", workbook, offset + _BOF_DT_OFFSET)[0])
-            continue
-        record = _xls_protection_from_record(workbook, rt, offset, size, dt)
-        if record is not None:
-            old_val = struct.unpack_from("<H", data, offset + record.verifier_offset)[0]
-            struct.pack_into("<H", data, offset + record.verifier_offset, 0)
-            logger.debug("strip: zeroed %s at offset 0x%04x (was 0x%04x)", record.gate.value, offset + record.verifier_offset, old_val)
-            changed = True
-    if changed:
-        logger.debug("strip: verifiers zeroed")
-    return bytes(data) if changed else None
+    for record in records:
+        for offset, size in record.clear:
+            data[offset : offset + size] = bytes(size)
+        for body_offset in record.drop:
+            struct.pack_into("<H", data, body_offset - 4, 0)
+        logger.debug("strip: cleared %s (%s)", record.gate.value, record.detail)
+    return bytes(data)
+
+
+def _xls_gate(record: _XlsProtection) -> Gate:
+    """Turn one enforced workbook protection into its gate."""
+    if record.verifier:
+        note = f"{record.detail}; 16-bit password verifier 0x{record.verifier:04x} -- mint a colliding password, or clear the records"
+        return Gate(gate=record.gate, recovery=RecoveryClass.COLLIDE, where=record.where, note=note)
+    return Gate(gate=record.gate, recovery=RecoveryClass.BYPASS, where=record.where, note=f"{record.detail}; no password -- clear the records")
 
 
 # --- PowerPoint parsing ([MS-PPT] Section 2.1.2) -------------------------------
@@ -1640,94 +2217,265 @@ def _clear_fib_encryption(word_document: bytes) -> bytes:
     return bytes(header)
 
 
-def _xls_xor_password_ok(password: str, key: int, verifier: int) -> bool:
-    """Whether ``password`` reproduces the stored Excel XorKey and 16-bit verifier."""
-    try:
-        return xor.create_xor_key_method1(password) == key and xor.password_verifier_method1(password) == verifier
-    except ValueError:
-        return False  # empty / oversized candidate can never be the XOR password
-
-
 def _doc_xor_password_ok(password: str, l_key: int) -> bool:
     """Whether ``password`` reproduces the stored Word 32-bit lKey verifier."""
+    return _doc_xor_match(password, l_key) is not None
+
+
+def _decrypt_summary_stream(ole: olefile.OleFileIO, password: str, open_info: _Rc4Open) -> dict[str, bytes]:
+    """Decrypt the ``encryption`` stream of an RC4 CryptoAPI document in place, if it has one.
+
+    RC4 CryptoAPI can keep the property-set streams (and, in Excel, a few more
+    streams and storages) inside this stream ([MS-OFFCRYPTO] Section 2.3.5.4). The
+    returned override is the stream at its original size with every region in
+    plaintext; :func:`_restore_encrypted_summary` then moves the content back into
+    real streams. RC4+MD5 has no such stream.
+
+    Raises:
+        UnreadableFileError: If the stream cannot be read or does not parse.
+
+    """
+    actual = _resolve_stream(ole, [_ENCRYPTED_SUMMARY])
+    if actual is None or open_info.is_md5:
+        return {}
+    packed = _require_stream(ole, actual)
     try:
-        return xor.password_verifier_method2(password) == l_key
-    except ValueError:
-        return False
+        plain = rc4legacy.decrypt_encrypted_summary(password, open_info.salt, open_info.key_bits, packed)
+    except (ValueError, struct.error) as exc:
+        msg = f"the encrypted summary stream {actual[0]!r} cannot be parsed: {exc}"
+        raise UnreadableFileError(msg) from exc
+    return {"/".join(actual): plain}
+
+
+def _summary_node(entry: rc4legacy.EncryptedSummaryEntry) -> CompoundNode:
+    """Turn one unpacked summary entry into the stream or storage it restores."""
+    if entry.is_stream:
+        return CompoundNode(name=entry.name, data=entry.data)
+    storage = read_tree(entry.data)  # a storage travels as a whole compound file
+    storage.name = entry.name
+    return storage
+
+
+def _restore_encrypted_summary(out: Path, edits: dict[str, bytes]) -> None:
+    """Move the content of a decrypted ``encryption`` stream back into real streams.
+
+    While the properties are encrypted the document carries an empty placeholder
+    DocumentSummaryInformation stream and no SummaryInformation stream. Putting
+    the real streams back and dropping ``encryption`` adds and removes directory
+    entries, which an in-place overwrite cannot do, so the container at ``out`` is
+    rebuilt. ``edits`` are the stream overrides just written to ``out``; when no
+    decrypted ``encryption`` stream is among them nothing happens.
+
+    Raises:
+        UnreadableFileError: If the decrypted stream does not hold a valid directory
+            of streams, so the properties cannot be restored.
+
+    """
+    name = next((key for key in edits if key.lower() == _ENCRYPTED_SUMMARY), None)
+    if name is None:
+        return
+    try:
+        nodes = [_summary_node(entry) for entry in rc4legacy.read_encrypted_summary(edits[name])]
+    except _PARSE_ERRORS as exc:
+        msg = f"the decrypted {name!r} stream does not hold a readable directory of streams: {exc}"
+        raise UnreadableFileError(msg) from exc
+    root = read_tree(out)
+    root.remove(name)
+    for node in nodes:
+        root.remove(node.name)
+        root.children.append(node)
+    logger.debug("decrypt legacy: rebuilding the container to restore %d stream(s) from %r", len(nodes), name)
+    write_tree(root, out)
 
 
 def _decrypt_doc_streams(ole: olefile.OleFileIO, password: str, open_info: _Rc4Open) -> dict[str, bytes]:
-    """Decrypt the WordDocument, Table and (optional) Data streams ([MS-OFFCRYPTO] Section 2.3.6)."""
+    """Decrypt every stream an RC4-encrypted Word document encrypts ([MS-DOC] Section 2.2.6.2 / 2.2.6.3).
+
+    That is ``WordDocument`` beyond its 68-byte clear prefix, the Table stream, the
+    ``Data`` stream when present and, for RC4 CryptoAPI with encrypted properties,
+    the ``encryption`` stream.
+    """
     params = _rc4_params(open_info, _DOC_BLOCK_SIZE)
-    result: dict[str, bytes] = {}
-    word_document = _read_stream(ole, _WORD_DOCUMENT)
-    if word_document is None:
-        return result
+    word_document, fib = _require_fib(ole)
     # Rebuild the FIB prefix in the clear, then splice in the decrypted body from 0x44 on.
     decrypted = rc4legacy.decrypt_stream(password, open_info.salt, word_document, params)
-    result[_WORD_DOCUMENT] = _clear_fib_encryption(word_document) + decrypted[_FIB_LEN:]
-
-    fib = _parse_fib(word_document)
-    if fib is not None:
-        table = _read_stream(ole, fib.table_stream)
-        if table is not None:
-            result[fib.table_stream] = rc4legacy.decrypt_stream(password, open_info.salt, table, params)
-    data = _read_stream(ole, "Data")
+    result: dict[str, bytes] = {_WORD_DOCUMENT: _clear_fib_encryption(word_document) + decrypted[_FIB_LEN:]}
+    table = _require_stream(ole, fib.table_stream)
+    result[fib.table_stream] = rc4legacy.decrypt_stream(password, open_info.salt, table, params)
+    data = _read_stream_strict(ole, "Data")
     if data is not None:
         result["Data"] = rc4legacy.decrypt_stream(password, open_info.salt, data, params)
+    result.update(_decrypt_summary_stream(ole, password, open_info))
     return result
 
 
-_KEEP: Final = -1  # overlay sentinel: keep the RC4-decrypted byte at this position
+def _decode_doc_xor_document(ole: olefile.OleFileIO, password: str) -> dict[str, bytes] | None:
+    """Decode an XOR-obfuscated Word document ([MS-DOC] Section 2.2.6.1) with ``password``.
 
+    Returns the decoded ``WordDocument``, Table and ``Data`` streams, or ``None``
+    when the document is not XOR-obfuscated.
 
-def _build_xls_buffers(records: list[tuple[int, int, int]], workbook: bytes) -> tuple[bytearray, list[int]]:
-    """Split the Workbook into (ciphertext-to-decrypt, plaintext-overlay) buffers.
+    Raises:
+        WrongPasswordError: If no reduction of the password reproduces ``lKey``.
+        NotImplementedError: For an encrypted Word 6.0/95 document.
 
-    ``encrypted`` carries the real ciphertext at data positions and zeros at record
-    headers / exempt records so the block-RC4 keystream stays byte-aligned with the
-    original stream. ``overlay`` marks each byte as keep-decrypted (``_KEEP``) or as
-    a literal plaintext byte to restore ([MS-XLS] Section 2.4.117 exemption list).
     """
-    encrypted = bytearray()
-    overlay: list[int] = []
-    for rt, offset, size in records:
-        body = workbook[offset : offset + size]
-        header = struct.pack("<HH", rt, size)
-        if rt == _RT_FILEPASS:
-            # Neutralise FilePass: zero its type so the output workbook is unencrypted.
-            overlay += [0, 0, *struct.pack("<H", size), *([0] * size)]
-            encrypted += bytes(4 + size)
-        elif rt in _BIFF_UNENCRYPTED:
-            overlay += [*header, *body]
-            encrypted += bytes(4 + size)
-        elif rt == _RT_BOUNDSHEET8:
-            overlay += [*header, *body[:4], *([_KEEP] * (size - 4))]
-            encrypted += bytes(8) + body[4:]
-        else:
-            overlay += [*header, *([_KEEP] * size)]
-            encrypted += bytes(4) + body
-    # Trailing bytes after the last BIFF record (stream padding) are plaintext;
-    # they must be included so the output matches the original stream length.
-    consumed = len(encrypted)
-    if consumed < len(workbook):
-        tail = workbook[consumed:]
-        encrypted += tail
-        overlay += list(tail)
-    return encrypted, overlay
+    word_document, fib = _require_fib(ole)
+    if fib.f_encrypted and fib.word6:
+        raise NotImplementedError(_WORD6_ENCRYPTED)
+    if not (fib.f_encrypted and fib.f_obfuscation):
+        return None
+    reduced = next((match for match in (_doc_xor_match(candidate, fib.l_key) for candidate in _default_candidates(_LegacyApp.DOC, password)) if match is not None), None)
+    if reduced is None:
+        msg = "incorrect password: candidate did not match the XOR lKey verifier"
+        raise WrongPasswordError(msg)
+    array = xor.create_xor_array_method1(reduced)
+    # The first 68 bytes are stored untransformed; rebuild the FIB with the
+    # encryption flags cleared and transform the rest at its true stream offset.
+    result: dict[str, bytes] = {_WORD_DOCUMENT: _clear_fib_encryption(word_document) + xor.xor_transform_method2(word_document[_FIB_LEN:], array, _FIB_LEN)}
+    result[fib.table_stream] = xor.xor_transform_method2(_require_stream(ole, fib.table_stream), array, 0)
+    data = _read_stream_strict(ole, "Data")
+    if data is not None:
+        result["Data"] = xor.xor_transform_method2(data, array, 0)
+    return result
+
+
+def _doc_bypass_edits(ole: olefile.OleFileIO) -> dict[str, bytes]:
+    """Stream overrides that lift the write reservation and the editing restrictions of a Word document.
+
+    ``FibBase.fReadOnlyRecommended`` is only a prompt and is left as it is.
+
+    Raises:
+        NotImplementedError: If the document has a password to open, or is a
+            protected Word 6.0/95 document; neither can be removed here.
+
+    """
+    word_document, fib = _require_fib(ole)
+    if fib.f_encrypted:
+        raise NotImplementedError(_DOC_OPEN_PROTECTED)
+    if fib.word6:
+        if _word6_protection_gates(word_document, fib):
+            raise NotImplementedError(_WORD6_REPORT_ONLY)
+        return {}
+    edits: dict[str, bytes] = {}
+    if fib.f_write_reservation:
+        logger.debug("bypass doc: clearing fWriteReservation flag")
+        data = bytearray(word_document)
+        flags = struct.unpack_from("<H", data, _FIB_FLAGS_OFFSET)[0]
+        struct.pack_into("<H", data, _FIB_FLAGS_OFFSET, flags & ~(1 << _FIB_BIT_FWRITERESERVATION))
+        edits[_WORD_DOCUMENT] = bytes(data)
+    table = _require_stream(ole, fib.table_stream)
+    dop = _require_dop(word_document, table)
+    if dop.protected:
+        logger.debug("bypass doc: stripping Dop protection (lKeyProtDoc=0x%08x)", dop.l_key_prot_doc)
+        edits[fib.table_stream] = _strip_dop_protection(table, dop)
+    return edits
 
 
 def _decrypt_xls_workbook(password: str, open_info: _Rc4Open, workbook: bytes) -> bytes:
-    """Decrypt the Excel Workbook stream, preserving the exempt records verbatim."""
-    records = _iter_biff(workbook)
-    encrypted, overlay = _build_xls_buffers(records, workbook)
-    params = _rc4_params(open_info, _XLS_BLOCK_SIZE)
-    out = bytearray(rc4legacy.decrypt_stream(password, open_info.salt, bytes(encrypted), params))
-    # Overlay literal plaintext bytes; _KEEP positions retain the decrypted value.
-    for i, marker in enumerate(overlay):
-        if marker != _KEEP:
-            out[i] = marker
-    return bytes(out[: len(workbook)])
+    """Decrypt one RC4-encrypted BIFF stream, keeping what the format stores in the clear.
+
+    The RC4 keystream runs over every byte of the stream in 1024-byte blocks
+    ([MS-XLS] Section 2.2.10), so the whole stream is first decrypted by position.
+    Then everything that was never encrypted is put back: each record header, the
+    bodies of the exempt records, the ``lbPlyPos`` prefix of BoundSheet8 and any
+    padding after the last record. A FilePass record is blanked (record type 0,
+    body zeroed), which leaves an unencrypted stream of identical length.
+
+    Raises:
+        UnreadableFileError: If the record chain is damaged.
+
+    """
+    out = bytearray(rc4legacy.decrypt_stream(password, open_info.salt, workbook, _rc4_params(open_info, _XLS_BLOCK_SIZE)))
+    end = 0
+    for rt, offset, size in _iter_biff(workbook):
+        end = offset + size
+        out[offset - 4 : offset] = workbook[offset - 4 : offset]
+        if rt == _RT_FILEPASS:
+            _neutralize_filepass(out, (offset, size))
+        elif rt in _BIFF_UNENCRYPTED:
+            out[offset:end] = workbook[offset:end]
+        elif rt == _RT_BOUNDSHEET8:
+            if size < _BOUNDSHEET8_PLAINTEXT_PREFIX:
+                msg = f"BoundSheet8 record at offset {offset - 4} is {size} bytes, shorter than its lbPlyPos field"
+                raise UnreadableFileError(msg)
+            out[offset : offset + _BOUNDSHEET8_PLAINTEXT_PREFIX] = workbook[offset : offset + _BOUNDSHEET8_PLAINTEXT_PREFIX]
+    out[end:] = workbook[end:]
+    return bytes(out)
+
+
+def _decrypt_xls_streams(ole: olefile.OleFileIO, password: str, open_info: _Rc4Open) -> dict[str, bytes]:
+    """Decrypt every stream an RC4-encrypted workbook encrypts ([MS-XLS] Section 2.2.10).
+
+    That is the workbook stream, the ``Revision Log``, the PivotCache streams and,
+    for RC4 CryptoAPI with encrypted properties, the ``encryption`` stream.
+    """
+    name, _ = _require_workbook(ole)
+    result = _decode_xls_streams(ole, name, _BiffCipher(password=password, open_info=open_info))
+    result.update(_decrypt_summary_stream(ole, password, open_info))
+    return result
+
+
+_PRE_BIFF8_ENCRYPTED: Final = "Excel 5.0/95 XOR obfuscation is not handled: the workbook cannot be decoded"
+_XLS_OPEN_PROTECTED: Final = "the workbook has a password to open that cannot be recovered from the file, which bypass cannot remove -- decrypt it with the password first"
+_XLS_SUMMARY_NEEDS_DECRYPT: Final = "the workbook opens with the built-in default password but keeps its properties in an encrypted stream; decrypt it first (no password needed), then bypass the result"
+
+
+def _decode_xls_xor_document(ole: olefile.OleFileIO, password: str) -> dict[str, bytes] | None:
+    """Decode an XOR-obfuscated workbook with ``password``; ``None`` when it has no FilePass.
+
+    Without a password (the empty string) the obfuscation array is rebuilt from the
+    file itself when that is possible, since the scramble is keyless.
+
+    Raises:
+        WrongPasswordError: If the password does not match the stored verifier.
+        NotImplementedError: For the Excel 5.0/95 FilePass.
+
+    """
+    name, workbook = _require_workbook(ole)
+    filepass = _xls_filepass(workbook)
+    if filepass is None:
+        return None
+    if filepass.pre_biff8:
+        raise NotImplementedError(_PRE_BIFF8_ENCRYPTED)
+    try:
+        cipher = _xls_xor_cipher(filepass, password)
+    except WrongPasswordError:
+        keyless = None if password else _xls_keyless_cipher(workbook, filepass)
+        if keyless is None:
+            raise
+        cipher = keyless
+    return _decode_xls_streams(ole, name, cipher)
+
+
+def _xls_bypass_edits(ole: olefile.OleFileIO) -> dict[str, bytes]:
+    """Stream overrides that lift every removable protection of a workbook.
+
+    A workbook that is XOR-obfuscated, or RC4-encrypted with the password Excel
+    applies by itself, is decoded first -- all of its encrypted streams -- and the
+    protection behind it is then stripped.
+
+    Raises:
+        NotImplementedError: If the workbook needs a password to open that the file
+            does not give away, or keeps its properties in an encrypted stream.
+
+    """
+    name, workbook = _require_workbook(ole)
+    filepass = _xls_filepass(workbook)
+    if filepass is None:
+        stripped = _strip_xls_protection(workbook)
+        return {} if stripped is None else {name: stripped}
+    cipher = _xls_keyless_cipher(workbook, filepass)
+    if cipher is None:
+        raise NotImplementedError(_PRE_BIFF8_ENCRYPTED if filepass.pre_biff8 else _XLS_OPEN_PROTECTED)
+    if cipher.open_info is not None and not cipher.open_info.is_md5 and _resolve_stream(ole, [_ENCRYPTED_SUMMARY]) is not None:
+        raise NotImplementedError(_XLS_SUMMARY_NEEDS_DECRYPT)
+    logger.debug("bypass xls: decoding %s before stripping", "RC4 with the default password" if cipher.open_info is not None else "XOR obfuscation")
+    edits = _decode_xls_streams(ole, name, cipher)
+    stripped = _strip_xls_protection(edits[name])
+    if stripped is not None:
+        edits[name] = stripped
+    return edits
 
 
 # --- PowerPoint stream decryption ([MS-PPT] Section 2.3.7) ---------------------
@@ -1940,11 +2688,18 @@ def _rc4_open_gate(app: str, open_info: _Rc4Open, opens_with_default: str | None
         _LegacyApp.XLS: "Workbook FilePass record (rt=0x2F)",
         _LegacyApp.PPT: "CryptSession10Container via Current User -> UserEditAtom",
     }[app]
+    mode = open_info.hashcat_mode
+    # A key size without a hashcat mode has no hash-line scheme either: the gate is a
+    # gap, like an agile tuple no mode ingests.
+    scheme = None if mode is None else open_info.hash_scheme
     if opens_with_default is not None:
-        return Gate(gate=GateType.OPEN, recovery=RecoveryClass.DEFAULT, scheme=open_info.hash_scheme, hashcat_mode=open_info.hashcat_mode, where=where, note=f"opens with the default password {opens_with_default!r}")
+        return Gate(gate=GateType.OPEN, recovery=RecoveryClass.DEFAULT, scheme=scheme, hashcat_mode=mode, where=where, note=f"opens with the default password {opens_with_default!r}")
+    if mode is None:
+        note = f"{open_info.key_bits}-bit RC4 (CryptoAPI) -- GAP: no hashcat mode handles a {open_info.key_bits}-bit key (9800 covers 40 and 128 bits only); verifying and decrypting with a known password still work"
+        return Gate(gate=GateType.OPEN, recovery=RecoveryClass.CRACK, where=where, note=note)
     recovery = RecoveryClass.KEYSPACE if open_info.is_forty_bit else RecoveryClass.CRACK
     note = "40-bit RC4 -- brute the 2^40 key directly (faster than the password)" if open_info.is_forty_bit else f"{open_info.key_bits}-bit RC4 -- extract and crack the SHA-1 verifier"
-    return Gate(gate=GateType.OPEN, recovery=recovery, scheme=open_info.hash_scheme, hashcat_mode=open_info.hashcat_mode, where=where, note=note)
+    return Gate(gate=GateType.OPEN, recovery=recovery, scheme=scheme, hashcat_mode=mode, where=where, note=note)
 
 
 def _signature_gate(names: set[str]) -> Gate | None:
@@ -2238,11 +2993,10 @@ class OleHandler(FormatHandler):
         if _rights_managed_streams(ole, names):
             return True  # the content is ciphertext whose key the rights-management server holds
         if app == _LegacyApp.DOC:
-            fib = _parse_fib(_read_stream(ole, _WORD_DOCUMENT) or b"")
-            return bool(fib and fib.f_encrypted and not fib.f_obfuscation)
+            fib = _require_fib(ole)[1]
+            return bool(fib.f_encrypted and not fib.f_obfuscation and not fib.word6)
         if app == _LegacyApp.XLS:
-            workbook = self._workbook(ole)
-            return workbook is not None and _xls_open(workbook) is not None
+            return _xls_open(_require_workbook(ole)[1]) is not None
         if app == _LegacyApp.PPT:
             return self._ppt_open_info(ole) is not None
         if app == _LegacyApp.MPP:
@@ -2250,14 +3004,6 @@ class OleHandler(FormatHandler):
             state = mpp_crypto.open_password_state(props, mpp_dir)
             return state.present and not state.handled  # the MPP9 password is a keyless decode
         return False
-
-    def _workbook(self, ole: olefile.OleFileIO) -> bytes | None:
-        """Read whichever of the Workbook/Book streams exists."""
-        for name in _WORKBOOK_STREAMS:
-            data = _read_stream(ole, name)
-            if data is not None:
-                return data
-        return None
 
     def _ppt_open_info(self, ole: olefile.OleFileIO) -> _Rc4Open | None:
         """Read the two PowerPoint streams and parse the open descriptor."""
@@ -2285,11 +3031,9 @@ class OleHandler(FormatHandler):
     def _legacy_open_info(self, ole: olefile.OleFileIO, app: str | None) -> _Rc4Open | None:
         """Dispatch to the per-app RC4 open-descriptor parser."""
         if app == _LegacyApp.DOC:
-            fib = _parse_fib(_read_stream(ole, _WORD_DOCUMENT) or b"")
-            return _doc_open(ole, fib) if fib else None
+            return _doc_open(ole, _require_fib(ole)[1])
         if app == _LegacyApp.XLS:
-            workbook = self._workbook(ole)
-            return _xls_open(workbook) if workbook is not None else None
+            return _xls_open(_require_workbook(ole)[1])
         if app == _LegacyApp.PPT:
             return self._ppt_open_info(ole)
         # MPP uses a proprietary Props-based password scheme, not [MS-OFFCRYPTO] RC4.
@@ -2305,13 +3049,9 @@ class OleHandler(FormatHandler):
                 logger.debug("open gate: opens with default password")
             return _rc4_open_gate(app, open_info, opens_with)
         if app == _LegacyApp.XLS:
-            workbook = self._workbook(ole)
-            if workbook is not None and _xls_xor_verifier(workbook) is not None:
-                return Gate(gate=GateType.OPEN, recovery=RecoveryClass.DECODE, where="Workbook FilePass record (XOR obfuscation)", note="keyless scramble -- rebuild the 16-byte array from known plaintext, or COLLIDE the 16-bit verifier")
+            return _xls_obfuscation_gate(_require_workbook(ole)[1])
         if app == _LegacyApp.DOC:
-            fib = _parse_fib(_read_stream(ole, _WORD_DOCUMENT) or b"")
-            if fib and fib.f_encrypted and fib.f_obfuscation:
-                return Gate(gate=GateType.OPEN, recovery=RecoveryClass.DECODE, where="WordDocument FibBase (fObfuscation=1); lKey verifier", note="keyless XOR scramble -- rebuild the array, or COLLIDE the 32-bit verifier")
+            return _doc_obfuscation_gate(_require_fib(ole)[1])
         if app == _LegacyApp.MPP:
             return self._mpp_open_gate(ole)
         return None
@@ -2426,49 +3166,46 @@ class OleHandler(FormatHandler):
         return [Gate(gate=GateType.MODIFY, recovery=RecoveryClass.READ, where=where, note=f"modify password (cleartext): {atom.password!r} -- read it, or STRIP the atom")]
 
     def _xls_protection_gates(self, ole: olefile.OleFileIO) -> list[Gate]:
-        """16-bit verifier gates in a plaintext Workbook (Password/FileSharing/Prot4Rev/Feat).
+        """Workbook, sheet, range, shared-revisions and write-reservation gates of a workbook.
 
-        The Password record (0x13) is routed to protect-WORKBOOK vs protect-SHEET by the
-        enclosing ``BOF.dt`` substream ([MS-XLS] Section 2.4.191), correcting the previous
-        blanket protect-SHEET label.
+        The gates are read from plaintext record bodies only. A workbook that is
+        XOR-obfuscated or RC4-encrypted with the built-in default password is decoded
+        in memory first, so the protection behind that open gate is listed too; one
+        that needs a real password yields nothing here until it is decrypted.
         """
-        workbook = self._workbook(ole)
-        if workbook is None or _xls_open(workbook) is not None:
-            return []  # encrypted workbook -- the records are unreadable until decrypted
-        notes = {
-            GateType.PROTECT_WORKBOOK: "16-bit verifier -- mint any colliding password or delete the record",
-            GateType.PROTECT_SHEET: "16-bit verifier -- mint any colliding password or delete the record",
-            GateType.MODIFY: "16-bit write-reservation verifier",
-            GateType.SHARED_REVISIONS: "16-bit shared-revisions verifier",
-            GateType.ALLOW_EDIT_RANGES: "16-bit allow-edit-ranges verifier",
-        }
-        records = _xls_protection_records(workbook)
+        plain = _xls_plain_workbook(_require_workbook(ole)[1])
+        if plain is None:
+            return []  # the record bodies are unreadable until the workbook is decrypted
+        records = _xls_protection_records(plain)
         logger.debug("xls protection: %d records", len(records))
-        return [Gate(gate=record.gate, recovery=RecoveryClass.COLLIDE, where=record.where, note=notes.get(record.gate, "")) for record in records]
+        return [_xls_gate(record) for record in records]
 
     def _doc_protection_gates(self, ole: olefile.OleFileIO) -> list[Gate]:
-        """Word write-reservation (cleartext) and restrict-editing (Dop) gates."""
-        word_document = _read_stream(ole, _WORD_DOCUMENT)
-        fib = _parse_fib(word_document or b"")
-        if word_document is None or fib is None or fib.f_encrypted:
+        """Word write-reservation (cleartext) and restrict-editing (Dop) gates.
+
+        ``FibBase.fReadOnlyRecommended`` on its own is the "open read-only?" prompt:
+        it involves no password and is not a gate.
+        """
+        word_document, fib = _require_fib(ole)
+        if fib.f_encrypted:
             return []  # encrypted/obfuscated: the Table-stream fields are unreadable until decoded
-        table = _read_stream(ole, fib.table_stream)
+        if fib.word6:
+            return _word6_protection_gates(word_document, fib)
+        table = _require_stream(ole, fib.table_stream)
         gates: list[Gate] = []
-        if fib.f_write_reservation or fib.f_read_only:
+        if fib.f_write_reservation:
             gates.append(self._doc_write_reservation_gate(word_document, table))
-        if table is not None:
-            dop = _parse_dop_protection(word_document, table)
-            if dop is not None and dop.protected:
-                gates.append(Gate(gate=GateType.RESTRICT_EDIT, recovery=RecoveryClass.STRIP, where="Table stream Dop.lKeyProtDoc + fProt* flags (DopBase)", note=f"lKeyProtDoc=0x{dop.l_key_prot_doc:08x} -- zero it and clear the fProt* bits (body is never encrypted; or COLLIDE the 32-bit verifier)"))
+        dop = _require_dop(word_document, table)
+        if dop.protected:
+            gates.append(_doc_restrict_gate(dop))
         return gates
 
-    def _doc_write_reservation_gate(self, word_document: bytes, table: bytes | None) -> Gate:
+    def _doc_write_reservation_gate(self, word_document: bytes, table: bytes) -> Gate:
         """Build the modify gate, reading the cleartext SttbfAssoc[0x11] string when present."""
         note = "the modify password is stored in clear -- read it (or clear fWriteReservation)"
-        if table is not None:
-            password = _sttbf_assoc_string(word_document, table, _ASSOC_WRITE_RESERVATION_INDEX)
-            if password is not None:
-                note = f"modify password (cleartext): {password!r}"
+        password = _sttbf_assoc_string(word_document, table, _ASSOC_WRITE_RESERVATION_INDEX)
+        if password is not None:
+            note = f"modify password (cleartext): {password!r}"
         return Gate(gate=GateType.MODIFY, recovery=RecoveryClass.READ, where="Table stream SttbfAssoc[0x11] (cleartext UTF-16LE); FibBase.fWriteReservation", note=note)
 
     def _legacy_hashes(self, ole: olefile.OleFileIO, names: set[str]) -> list[ExtractedHash]:
@@ -2505,6 +3242,7 @@ class OleHandler(FormatHandler):
             for stream_path, data in edits.items():
                 logger.debug("decrypt legacy: writing stream %s (%d bytes)", stream_path, len(data))
                 out_ole.write_stream(stream_path.split("/"), data)
+        _restore_encrypted_summary(out, edits)
 
     def _decrypt_legacy_xor(self, ole: olefile.OleFileIO, app: str | None, password: str) -> dict[str, bytes] | None:
         """Decode a keyless XOR-obfuscated open gate with the supplied password.
@@ -2517,52 +3255,10 @@ class OleHandler(FormatHandler):
         password does not match the stored verifier.
         """
         if app == _LegacyApp.XLS:
-            workbook = self._workbook(ole)
-            if workbook is None:
-                return None
-            verifier = _xls_xor_verifier(workbook)
-            if verifier is None:
-                return None
-            return self._decode_xls_xor_streams(ole, workbook, verifier, password)
+            return _decode_xls_xor_document(ole, password)
         if app == _LegacyApp.DOC:
-            fib = _parse_fib(_read_stream(ole, _WORD_DOCUMENT) or b"")
-            if fib is None or not (fib.f_encrypted and fib.f_obfuscation):
-                return None
-            return self._decode_doc_xor_streams(ole, fib, password)
+            return _decode_doc_xor_document(ole, password)
         return None
-
-    def _decode_xls_xor_streams(self, ole: olefile.OleFileIO, workbook: bytes, verifier: tuple[int, int], password: str) -> dict[str, bytes]:
-        """Confirm the password against the stored (key, verifier) and decode the Workbook."""
-        key, verif16 = verifier
-        used = next((c for c in _default_candidates(_LegacyApp.XLS, password) if _xls_xor_password_ok(c, key, verif16)), None)
-        if used is None:
-            msg = "incorrect password: no candidate matched the XOR verifier"
-            raise WrongPasswordError(msg)
-        array = xor.create_xor_array_method1(used)
-        name = next(n for n in _WORKBOOK_STREAMS if _read_stream(ole, n) is not None)
-        return {name: _decode_xls_xor(workbook, array)}
-
-    def _decode_doc_xor_streams(self, ole: olefile.OleFileIO, fib: _FibInfo, password: str) -> dict[str, bytes]:
-        """Confirm the 32-bit lKey and decode the WordDocument/Table/Data streams (Method 2)."""
-        used = next((c for c in _default_candidates(_LegacyApp.DOC, password) if _doc_xor_password_ok(c, fib.l_key)), None)
-        if used is None:
-            msg = "incorrect password: candidate did not match the XOR lKey verifier"
-            raise WrongPasswordError(msg)
-        array = xor.create_xor_array_method1(used)
-        result: dict[str, bytes] = {}
-        word_document = _read_stream(ole, _WORD_DOCUMENT)
-        if word_document is not None:
-            # First 68 bytes are stored untransformed ([MS-DOC] Section 2.2.6.1); rebuild
-            # the FIB with the encryption flags cleared and transform the rest.
-            body = xor.xor_transform_method2(word_document[_FIB_LEN:], array, _FIB_LEN)
-            result[_WORD_DOCUMENT] = _clear_fib_encryption(word_document) + body
-        table = _read_stream(ole, fib.table_stream)
-        if table is not None:
-            result[fib.table_stream] = xor.xor_transform_method2(table, array, 0)
-        data = _read_stream(ole, "Data")
-        if data is not None:
-            result["Data"] = xor.xor_transform_method2(data, array, 0)
-        return result
 
     def _pick_legacy_password(self, open_info: _Rc4Open, app: str | None, password: str) -> str:
         """Return the first candidate password that verifies, or raise ``ValueError``."""
@@ -2577,11 +3273,7 @@ class OleHandler(FormatHandler):
         if app == _LegacyApp.DOC:
             return _decrypt_doc_streams(ole, password, open_info)
         if app == _LegacyApp.XLS:
-            workbook = self._workbook(ole)
-            if workbook is None:
-                return {}
-            name = next(n for n in _WORKBOOK_STREAMS if _read_stream(ole, n) is not None)
-            return {name: _decrypt_xls_workbook(password, open_info, workbook)}
+            return _decrypt_xls_streams(ole, password, open_info)
         return {}
 
     def _decrypt_ppt(self, ole: olefile.OleFileIO, path: Path, out: Path, password: str) -> None:
@@ -2706,68 +3398,9 @@ class OleHandler(FormatHandler):
         return edits
 
     def _bypass_xls(self, ole: olefile.OleFileIO) -> dict[str, bytes]:
-        """Strip removable Workbook protection, decoding XOR obfuscation first if present."""
-        workbook = self._workbook(ole)
-        if workbook is None:
-            return {}
-        decoded_xor = False
-        if _find_filepass(workbook) is not None:
-            verifier = _xls_xor_verifier(workbook)
-            if verifier is None:
-                logger.debug("bypass xls: RC4-encrypted, deferring to decrypt")
-                return {}
-            logger.debug("bypass xls: XOR obfuscation, decoding")
-            workbook = self._bypass_xls_xor(workbook, verifier)  # decode; raises on honest failure
-            decoded_xor = True
-        stripped = _strip_xls_verifiers(workbook)
-        if stripped is not None:
-            logger.debug("bypass xls: stripped protection verifiers")
-            workbook = stripped
-        elif not decoded_xor:
-            return {}  # plaintext workbook with nothing removable
-        name = next(n for n in _WORKBOOK_STREAMS if _read_stream(ole, n) is not None)
-        logger.debug("bypass xls: writing %s (%d bytes)", name, len(workbook))
-        return {name: workbook}
-
-    def _bypass_xls_xor(self, workbook: bytes, verifier: tuple[int, int]) -> bytes:
-        """Decode an XOR-obfuscated Workbook with no password, then return the plaintext stream.
-
-        Reconstructs the 16-byte obfuscation array from the stored ``XorKey``, the fixed
-        ``PadArray`` and known-plaintext Globals records (:func:`xor.reconstruct_password`,
-        validated by the 32-bit XorKey+verifier match). If reconstruction fails there is no
-        honest way to strip the protection, so this raises instead of silently returning an
-        unchanged copy (the exact bug this path fixes).
-        """
-        key, verif16 = verifier
-        logger.debug("XOR decode: xorKey=0x%04x verifier=0x%04x", key, verif16)
-        known = _xls_xor_known_array(workbook)
-        logger.debug("XOR decode: %d known-plaintext records for array reconstruction", len(known))
-        password = xor.reconstruct_password(key, verif16, known)
-        if password is None:
-            msg = "cannot bypass XOR obfuscation: password-free array reconstruction failed -- run `decrypt` with the password"
-            raise ValueError(msg)
-        logger.debug("XOR decode: array reconstructed, decoding %d bytes", len(workbook))
-        return _decode_xls_xor(workbook, xor.create_xor_array_method1(password))
+        """Strip removable Workbook protection, decoding a keyless open gate first if present."""
+        return _xls_bypass_edits(ole)
 
     def _bypass_doc(self, ole: olefile.OleFileIO) -> dict[str, bytes]:
         """Clear the write-reservation flag and strip the restrict-editing Dop state."""
-        word_document = _read_stream(ole, _WORD_DOCUMENT)
-        fib = _parse_fib(word_document or b"")
-        if word_document is None or fib is None:
-            return {}
-        edits: dict[str, bytes] = {}
-        if fib.f_write_reservation:
-            logger.debug("bypass doc: clearing fWriteReservation flag")
-            data = bytearray(word_document)
-            flags = struct.unpack_from("<H", data, _FIB_FLAGS_OFFSET)[0]
-            flags &= ~(1 << _FIB_BIT_FWRITERESERVATION)
-            struct.pack_into("<H", data, _FIB_FLAGS_OFFSET, flags)
-            edits[_WORD_DOCUMENT] = bytes(data)
-        if not fib.f_encrypted:
-            table = _read_stream(ole, fib.table_stream)
-            if table is not None:
-                dop = _parse_dop_protection(word_document, table)
-                if dop is not None and dop.protected:
-                    logger.debug("bypass doc: stripping DOP protection (lKeyProtDoc=0x%08x)", dop.l_key_prot_doc)
-                    edits[fib.table_stream] = _strip_dop_protection(table, dop)
-        return edits
+        return _doc_bypass_edits(ole)

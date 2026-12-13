@@ -49,7 +49,7 @@ The Office XP/2003 encryption, and the first Office scheme with user-selectable 
 - **KDF**: `H0 = SHA1(salt || UTF16LE(password))` → `key = SHA1(H0 || LE32(block))[:keyBytes]`
 - **Key sizes**: 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128 bits (8-bit steps, [MS-OFFCRYPTO] Section 2.3.5)
 - **40-bit special case**: key is `Hfinal[:5]` zero-padded to 16 bytes; the 2^40 keyspace is brute-forceable (`KEYSPACE`)
-- **hashcat**: `9800` (`$oldoffice$3` for 40-bit, `$oldoffice$4` for >40-bit), plus `9810`/`9820` collider/MITM variants
+- **hashcat**: `9800` (`$oldoffice$3` for 40-bit, `$oldoffice$4` for 128-bit), plus `9810`/`9820` collider/MITM variants. The line has no key-size token, so the other key sizes (48 to 120 bits) have no hashcat mode: the toolkit emits only its own `$office-open$` line for them and can still verify and decrypt with a known password. For 40-bit `.doc` and `.xls` files the line has five tokens: hashcat's optional sixth token (32 ciphertext bytes from the second RC4 block) makes it drop every candidate whose decryption of those bytes has fewer than ten zero bytes, and nothing in the file says what plaintext lies at that fixed offset — number-format text there would reject the correct password
 - **Toolkit `--format opt`**: `$office$*sha1*rc4-{keybits}*stream*0*<salt>*<encverifier>*<encverifierhash>`
 
 ### CryptoAPI CSP inventory
@@ -68,12 +68,12 @@ Removed from XP: Gemplus, Infineon, Exchange, Schlumberger. The `Enhanced RSA an
 
 | Gate | Where | Recovery | Verifier | Note |
 |---|---|---|---|---|
-| Sheet protection | `.xls` `Password` record (0x13) in worksheet substream | `COLLIDE` / `STRIP` | 16-bit Method 1 | |
-| Workbook protection | `.xls` `Password` record (0x13) in globals substream | `COLLIDE` / `STRIP` | 16-bit Method 1 | |
+| Sheet protection | `.xls` `Protect` record (0x12) in worksheet substream, verifier in `Password` (0x13) | `COLLIDE` / `STRIP` | 16-bit Method 1 | No `Password` record when protected without a password |
+| Workbook protection | `.xls` `Protect` (0x12) / `WinProtect` (0x19) in globals substream, verifier in `Password` (0x13) | `COLLIDE` / `STRIP` | 16-bit Method 1 | Usually behind RC4 with the default password |
 | Write-reservation (modify) | `.xls` `FileSharing` record (0x5B) | `COLLIDE` / `STRIP` | 16-bit Method 1 | |
-| Allow-edit-ranges | `.xls` `Feat/FeatProtection` record (0x867) | `COLLIDE` / `STRIP` | 16-bit Method 1 | |
+| Allow-edit-ranges | `.xls` `Feat/FeatProtection` record (0x868) | `COLLIDE` / `STRIP` | 16-bit Method 1 | Stored in a 32-bit field after the range array |
 | Shared revisions | `.xls` `Prot4RevPass` record (0x1BC) | `COLLIDE` / `STRIP` | 16-bit Method 1 | |
-| Restrict editing | `.doc` `DopBase.lKeyProtDoc` (Table stream) | `COLLIDE` / `STRIP` | 32-bit Method 2 | |
+| Restrict editing | `.doc` `DopBase` lock flags, verifier in `lKeyProtDoc` at +78 (Table stream) | `COLLIDE` / `STRIP` | 32-bit Method 2 | Flags decide; the verifier may be 0 |
 | Modify password | `.doc` `SttbfAssoc` index 0x11 (Table stream) | `READ` | cleartext UTF-16LE | Password stored verbatim |
 | Modify password | `.ppt` `ModifyPasswordAtom` (0x0FBA, instance 3) | `READ` | cleartext UTF-16LE | Password stored verbatim |
 | VBA project lock | `PROJECT` stream `CMG` / `DPB` / `GC` values (in a `.ppt`: inside the `VbaProjectStg` record) | `STRIP` / `CRACK` | SHA-1 or cleartext | hashcat 110 for hash case |

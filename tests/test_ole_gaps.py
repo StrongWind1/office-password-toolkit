@@ -120,6 +120,9 @@ def test_reconstruct_password_is_verifier_validated() -> None:
 
 # --- Item 4: BOF.dt routes protect-WORKBOOK vs protect-SHEET --------------------
 
+# Real Word / Excel 2003 files that carry protection but no password to open.
+PROTECTED = Path(__file__).parent / "corpus" / "protected"
+
 
 def _biff_record(rt: int, body: bytes) -> bytes:
     return struct.pack("<HH", rt, len(body)) + body
@@ -129,64 +132,66 @@ def _biff_bof(dt: int) -> bytes:
     return _biff_record(0x0809, struct.pack("<HH", 0x0600, dt) + bytes(12))
 
 
-def test_password_record_routed_by_bof_dt() -> None:
-    workbook = (
-        _biff_bof(0x0005)  # globals substream
-        + _biff_record(0x0013, struct.pack("<H", 0x1234))
-        + _biff_record(0x000A, b"")  # EOF
-        + _biff_bof(0x0010)  # worksheet substream
-        + _biff_record(0x0013, struct.pack("<H", 0x5678))
-        + _biff_record(0x000A, b"")
-    )
-    gates = {r.gate: r.verifier for r in O._xls_protection_records(workbook)}
-    assert gates[GateType.PROTECT_WORKBOOK] == 0x1234
-    assert gates[GateType.PROTECT_SHEET] == 0x5678
+def test_password_record_routed_by_bof_dt(tmp_path: Path) -> None:
+    # A real workbook with both locks: the Globals substream (BOF.dt=0x0005) holds the
+    # workbook password "Book1234_", the worksheet substream (dt=0x0010) the sheet
+    # password "Sheet1234_". Each is reported because the Protect record of its own
+    # substream is set, and with the verifier stored beside that record.
+    plain = tmp_path / "plain.xls"
+    HANDLER.decrypt(_corpus("xls-composite-open-modify-sheet-workbook-2003.xls"), plain, "Open1234_")
+    gates = {r.gate: r.verifier for r in O._xls_protection_records(_workbook_bytes(plain))}
+    assert gates[GateType.PROTECT_WORKBOOK] == xormod.password_verifier_method1("Book1234_")
+    assert gates[GateType.PROTECT_SHEET] == xormod.password_verifier_method1("Sheet1234_")
 
 
 # --- Item 7: FeatProtection allow-edit-ranges ----------------------------------
 
+# Real Excel 2003 files with one range protected by the password "Range1234_". The
+# range password is FeatProtection.wPassword inside a Feat record (rt=0x0868).
+_RANGE_VERIFIER = 0xF483
 
-def _feat_protection_body(wpassword: int, c_ref: int = 0) -> bytes:
-    """Build a Feat record body for ISFPROTECTION ([MS-XLS] Section 2.4.99 / 2.5.124).
 
-    Layout: isf(2) + reserved1(1) + reserved2(4) + cRef(2) + Ref8[cRef] + cbFeatData(4)
-    + reserved3(2) + fSD(4) + wPassword(2).
-    """
-    isf = struct.pack("<H", 0x0002)  # ISFPROTECTION
-    reserved1 = b"\x00"
-    reserved2 = b"\x00\x00\x00\x00"
-    cref = struct.pack("<H", c_ref)
-    refs = b"\x00" * (8 * c_ref)  # each Ref8 is 8 bytes
-    cb_feat_data = struct.pack("<I", 6)  # fSD(4) + wPassword(2) = 6
-    reserved3 = b"\x00\x00"
-    fsd = struct.pack("<I", 0)
-    wpass = struct.pack("<H", wpassword)
-    return isf + reserved1 + reserved2 + cref + refs + cb_feat_data + reserved3 + fsd + wpass
+def _feat_record_offsets(workbook: bytes) -> list[int]:
+    """Body offsets of the Feat (0x0868) records, found by a plain record walk."""
+    found = []
+    pos = 0
+    while pos + 4 <= len(workbook):
+        rt, size = struct.unpack_from("<HH", workbook, pos)
+        if rt == 0x0868:
+            found.append(pos + 4)
+        pos += 4 + size
+    return found
 
 
 def test_featprotection_allow_edit_ranges_enumerated_and_stripped() -> None:
-    body = _feat_protection_body(0xABCD)
-    workbook = _biff_bof(0x0005) + _biff_record(0x0867, body) + _biff_record(0x000A, b"")
-    records = O._xls_protection_records(workbook)
-    assert [r.gate for r in records] == [GateType.ALLOW_EDIT_RANGES]
-    assert records[0].verifier == 0xABCD
-    stripped = O._strip_xls_verifiers(workbook)
+    workbook = _workbook_bytes(PROTECTED / "xls-allow-edit-ranges-2003.xls")
+    assert xormod.password_verifier_method1("Range1234_") == _RANGE_VERIFIER
+    ranges = [r for r in O._xls_protection_records(workbook) if r.gate is GateType.ALLOW_EDIT_RANGES]
+    assert [r.verifier for r in ranges] == [_RANGE_VERIFIER]
+    stripped = O._strip_xls_protection(workbook)
     assert stripped is not None
-    assert not O._xls_protection_records(stripped)  # verifier zeroed -> no longer a gate
+    assert len(stripped) == len(workbook)
+    assert not O._xls_protection_records(stripped)  # range password and sheet lock both gone
 
 
 def test_featprotection_with_refs() -> None:
-    body = _feat_protection_body(0x9999, c_ref=2)
-    workbook = _biff_bof(0x0005) + _biff_record(0x0867, body) + _biff_record(0x000A, b"")
-    records = O._xls_protection_records(workbook)
-    assert len(records) == 1
-    assert records[0].verifier == 0x9999
+    # The r1 and r2 samples protect different ranges; the verifier follows the Ref8U array in both.
+    first = _workbook_bytes(PROTECTED / "p-xls-range-r1-2003.xls")
+    second = _workbook_bytes(PROTECTED / "p-xls-range-r2-2003.xls")
+    (at_first,), (at_second,) = _feat_record_offsets(first), _feat_record_offsets(second)
+    assert first[at_first + 27 : at_first + 35] != second[at_second + 27 : at_second + 35]  # the Ref8U differs
+    for workbook in (first, second):
+        ranges = [r for r in O._xls_protection_records(workbook) if r.gate is GateType.ALLOW_EDIT_RANGES]
+        assert [r.verifier for r in ranges] == [_RANGE_VERIFIER]
 
 
 def test_featprotection_non_protection_isf_ignored() -> None:
-    body = struct.pack("<H", 0x0003) + b"\x00" * 20  # isf=3 (not ISFPROTECTION)
-    workbook = _biff_bof(0x0005) + _biff_record(0x0867, body) + _biff_record(0x000A, b"")
-    assert not O._xls_protection_records(workbook)
+    # The real record with its shared-feature type changed from ISFPROTECTION (2) to ISFFEC2 (3).
+    workbook = bytearray(_workbook_bytes(PROTECTED / "xls-allow-edit-ranges-2003.xls"))
+    (offset,) = _feat_record_offsets(bytes(workbook))
+    assert struct.unpack_from("<H", workbook, offset + 12)[0] == 0x0002  # isf follows the 12-byte FrtHeader
+    struct.pack_into("<H", workbook, offset + 12, 0x0003)
+    assert GateType.ALLOW_EDIT_RANGES not in [r.gate for r in O._xls_protection_records(bytes(workbook))]
 
 
 def test_filesharing_verifier_read_at_offset_two() -> None:
@@ -248,21 +253,20 @@ def _word_fib_with_table(dop: bytes, sttb: bytes) -> tuple[bytes, bytes]:
     return bytes(fib), table
 
 
-def _dop(flags2: int, l_key: int) -> bytes:
-    dop = bytearray(84)
-    struct.pack_into("<I", dop, 4, flags2)
-    struct.pack_into("<I", dop, 80, l_key)
-    return bytes(dop)
-
-
 def test_dop_restrict_edit_parsed_and_stripped() -> None:
-    flags2 = (1 << 25) | (1 << 30)  # fProtEnabled + fLockRev ([MS-DOC] Section 2.7.2)
-    word_document, table = _word_fib_with_table(_dop(flags2, 0xDEADBEEF), b"")
+    # A real document protected for filling in forms with the password "Restrict1234_":
+    # DopBase.fProtEnabled is set and lKeyProtDoc holds the Method 2 verifier.
+    with olefile.OleFileIO(str(PROTECTED / "doc-restrict-forms-2013.doc")) as ole:
+        word_document = ole.openstream("WordDocument").read()
+        table_name = "1Table" if struct.unpack_from("<H", word_document, 10)[0] & 0x0200 else "0Table"
+        table = ole.openstream(table_name).read()
     parsed = O._parse_dop_protection(word_document, table)
     assert parsed is not None
-    assert parsed.l_key_prot_doc == 0xDEADBEEF
+    assert parsed.l_key_prot_doc == xormod.password_verifier_method2("Restrict1234_")
+    assert parsed.flags2 & (1 << 25)  # fProtEnabled ([MS-DOC] Section 2.7.2)
     assert parsed.protected is True
     stripped_table = O._strip_dop_protection(table, parsed)
+    assert len(stripped_table) == len(table)
     reparsed = O._parse_dop_protection(word_document, stripped_table)
     assert reparsed is not None
     assert reparsed.l_key_prot_doc == 0
@@ -283,7 +287,7 @@ def _sttbf_assoc(entries: dict[int, str], count: int = 18) -> bytes:
 
 def test_sttbf_assoc_write_reservation_readable() -> None:
     sttb = _sttbf_assoc({0x11: "letmein"})
-    word_document, table = _word_fib_with_table(_dop(0, 0), sttb)
+    word_document, table = _word_fib_with_table(bytes(84), sttb)  # an all-zero DopBase before the STTB
     assert O._sttbf_assoc_string(word_document, table, 0x11) == "letmein"
 
 

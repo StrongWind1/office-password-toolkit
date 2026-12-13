@@ -209,9 +209,10 @@ What Python code needs to extract for each gate — field names, types, location
 
 #### 🟡 Sheet Protection — .xls binary
 
-- **Location:** `Password` record (`rt` = 0x0013) in the worksheet/chart/macro/dialog substream
-- **Gate active when:** `Protect` record (`rt` = 0x0012) has `fLock` = 0x0001 AND `Password` record exists with `wPassword` ≠ 0x0000
-- **Extract:** `wPassword` — u16 LE (the 16-bit verifier)
+- **Location:** `Protect` record (`rt` = 0x0012) in the worksheet/chart/macro/dialog substream, with `ObjProtect` (0x0063), `ScenarioProtect` (0x00DD) and, when a password is set, `Password` (0x0013) beside it
+- **Gate active when:** the `Protect` record has `fLock` = 0x0001. A sheet protected without a password has no `Password` record at all (the rights-management placeholder templates `PROTTPLN.XLS` / `PROTTPLV.XLS` are real examples), so the verifier does not decide whether the sheet is locked.
+- **Extract:** `wPassword` — u16 LE (the 16-bit verifier), when the `Password` record exists
+- **Remove:** zero `fLock`, `fLockObj`, `fScenProtect` and `wPassword` in place
 
 #### 🟡 Sheet Protection — .xlsx OOXML
 
@@ -223,9 +224,10 @@ What Python code needs to extract for each gate — field names, types, location
 
 #### 🟡 Workbook Protection — .xls binary
 
-- **Location:** `Password` record (`rt` = 0x0013) in the **Globals** substream
-- **Gate active when:** `Protect` record in Globals has `fLock` = 0x0001
-- **Extract:** `wPassword` — u16 LE
+- **Location:** `WinProtect` (`rt` = 0x0019), `Protect` (0x0012) and `Password` (0x0013) records in the **Globals** substream
+- **Gate active when:** `Protect.fLock` = 0x0001 (structure) or `WinProtect.fLockWn` = 0x0001 (windows)
+- **Extract:** `wPassword` — u16 LE; 0x0000 = locked without a password
+- **Note:** a workbook locked with a password is normally also RC4-encrypted under the fixed default password, so these records are only readable after decrypting with `VelvetSweatshop`
 
 #### 🟡 Workbook Protection — .xlsx OOXML
 
@@ -267,7 +269,7 @@ What Python code needs to extract for each gate — field names, types, location
 #### 🟡 Revision Protection — .xls binary
 
 - **Location:** `Prot4RevPass` record (`rt` = 0x01BC)
-- **Gate active when:** `Prot4Rev` record (`rt` = 0x01AF) has `fRevLock` = 0x0001 AND `protPwdRev` ≠ 0x0000
+- **Gate active when:** `Prot4Rev` record (`rt` = 0x01AF) has `fRevLock` = 0x0001; `protPwdRev` = 0x0000 then means locked without a password
 - **Extract:** `protPwdRev` — u16 LE
 
 #### 🟡 VBA Project Lock

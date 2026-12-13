@@ -113,11 +113,17 @@ def test_rc4_48bit_gate_detection() -> None:
 
 
 def test_rc4_48bit_hash_extraction() -> None:
-    """48-bit RC4-CryptoAPI must produce a $oldoffice$4 hash (digit 4 = key > 40-bit)."""
+    """48-bit RC4-CryptoAPI has no hashcat mode: only the self-describing line is emitted.
+
+    ``$oldoffice$4`` tells hashcat 9800 the key is 128 bits, so a 48-bit file must
+    not be given that digit. Its hash is the ``$office-open$`` line, which names the
+    key size, and it carries no hashcat mode.
+    """
     path = _corpus("lab/o2003__excel13.xls")
-    line = _open_hash(path)
-    assert line is not None
-    assert line.startswith("$oldoffice$4*")
+    (extracted,) = [h for h in HANDLER.extract(path) if h.gate is GateType.OPEN]
+    assert extracted.hashcat_mode is None
+    assert extracted.value.startswith("$office-open$*sha1*rc4-48*stream*0*")
+    assert "$oldoffice$" not in extracted.value
 
 
 def test_rc4_48bit_verify_does_not_crash() -> None:
@@ -169,7 +175,6 @@ def test_decrypt_wrong_password_raises(tmp_path: Path) -> None:
     "name",
     [
         "encrypted/50833.xls",
-        "encrypted/rc4cryptoapi_password.doc",
         "encrypted/xor_password_123456789012345.xls",
     ],
 )
@@ -179,4 +184,15 @@ def test_bypass_new_file_input_untouched(tmp_path: Path, name: str) -> None:
     out = tmp_path / "bypassed.out"
     HANDLER.bypass(src, out)
     assert olefile.isOleFile(str(out))
+    assert hashlib.sha256(src.read_bytes()).hexdigest() == before  # input never modified
+
+
+def test_bypass_refuses_a_document_it_cannot_open(tmp_path: Path) -> None:
+    """A password to open is protection bypass cannot remove: it says so and writes nothing."""
+    src = _corpus("encrypted/rc4cryptoapi_password.doc")
+    before = hashlib.sha256(src.read_bytes()).hexdigest()
+    out = tmp_path / "bypassed.out"
+    with pytest.raises(NotImplementedError, match="password to open"):
+        HANDLER.bypass(src, out)
+    assert not out.exists()
     assert hashlib.sha256(src.read_bytes()).hexdigest() == before  # input never modified

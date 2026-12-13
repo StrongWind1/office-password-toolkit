@@ -11,7 +11,8 @@ live in the Compound File Binary container ([MS-CFB]) of Word/Excel/PowerPoint
 * **RC4 CryptoAPI + SHA-1** -- Office XP/2003 ("Office Binary Document RC4
   CryptoAPI Encryption", [MS-OFFCRYPTO] Section 2.3.5). hashcat modes
   9800/9810/9820, hash tag ``$oldoffice$3`` (40-bit key) / ``$oldoffice$4``
-  (128-bit key).
+  (128-bit key). The other key sizes the spec allows (48 to 120 bits) verify and
+  decrypt here but have no hashcat mode.
 
 Both derive an RC4 key from the UTF-16LE password and a 16-byte salt, then
 decrypt a 16-byte verifier plus its stored hash to confirm a candidate. Neither
@@ -89,9 +90,10 @@ _FLAG_FAES: Final = 0x20  # Set only by the AES standard/agile schemes, never by
 # The two RC4 key sizes hashcat can represent, and their "$oldoffice$" version digit.
 _KEYSIZE_40: Final = 40  # -> $oldoffice$3
 _KEYSIZE_128: Final = 128  # -> $oldoffice$4
-# Per [MS-OFFCRYPTO] Section 2.3.5, the spec allows key sizes 40-128 in 8-bit
-# steps. The $oldoffice$ digit: 3 = 40-bit (zero-padded to 128-bit RC4 key),
-# 4 = any size > 40-bit (key is Hfinal[:keyBits/8], no padding).
+# [MS-OFFCRYPTO] Section 2.3.5.1 allows key sizes 40-128 in 8-bit steps, but the
+# "$oldoffice$" line carries no key-size token: hashcat 9800 reads digit 3 as a
+# 40-bit key (zero-padded to 128 bits) and digit 4 as a 128-bit key. Every other
+# size (48, 56, ...) has no digit and therefore no hashcat mode.
 _CRYPTOAPI_VERSION_BY_KEYSIZE: Final = {_KEYSIZE_40: 3, _KEYSIZE_128: 4}
 # 40-bit keys are Hfinal[0:5] padded with 11 zero bytes up to the 16-byte schedule.
 _KEY40_REAL_BYTES: Final = 5
@@ -107,7 +109,7 @@ class Rc4Scheme(StrEnum):
     """The two legacy RC4 document-open families this module implements."""
 
     MD5 = "rc4-md5"  # Office 97/2000, MD5 KDF, 40-bit key (Section 2.3.6).
-    CRYPTOAPI = "rc4-cryptoapi"  # Office XP/2003, SHA-1 KDF, 40- or 128-bit key (Section 2.3.5).
+    CRYPTOAPI = "rc4-cryptoapi"  # Office XP/2003, SHA-1 KDF, 40- to 128-bit key (Section 2.3.5).
 
 
 # --- RC4 + MD5, 40-bit (Office 97/2000, $oldoffice$0 / $oldoffice$1) ---
@@ -238,6 +240,17 @@ def rc4_cryptoapi_verify(password: str, salt: bytes, key_bits: int, enc_verifier
     return result
 
 
+def rc4_cryptoapi_version_digit(key_size_bits: int) -> int | None:
+    """Return the ``$oldoffice$`` version digit for a CryptoAPI RC4 key size, or ``None``.
+
+    hashcat 9800 knows two key sizes: digit ``3`` is a 40-bit key and digit ``4`` a
+    128-bit key. The line has no key-size token, so any other size the spec allows
+    (48, 56, ... 120 bits) cannot be expressed and has no hashcat mode; for those
+    this returns ``None`` and the caller emits only the ``$office-open$`` line.
+    """
+    return _CRYPTOAPI_VERSION_BY_KEYSIZE.get(key_size_bits)
+
+
 def rc4_cryptoapi_hash_line(version_digit: int, key_size_bits: int, salt: bytes, enc_verifier: bytes, enc_verifier_hash: bytes) -> str:
     """Format the hashcat 9800 (``$oldoffice$3`` / ``$oldoffice$4``) hash line.
 
@@ -254,16 +267,14 @@ def rc4_cryptoapi_hash_line(version_digit: int, key_size_bits: int, salt: bytes,
     the extractor.)
 
     Raises:
-        ValueError: If ``version_digit`` is not 3 or 4, or the digit disagrees
-            with the key size (3 for 40-bit, 4 for >40-bit).
+        ValueError: If the key size is not 40 or 128 bits (hashcat has no mode for
+            any other size), or ``version_digit`` disagrees with the key size.
 
     """
-    # [MS-OFFCRYPTO] Section 2.3.5 allows key sizes 40-128 in 8-bit steps.
-    # Digit 3 = 40-bit (zero-padded), digit 4 = any size > 40-bit.
-    if not (_KEYSIZE_40 <= key_size_bits <= _KEYSIZE_128 and key_size_bits % 8 == 0):
-        msg = f"rc4-cryptoapi key size must be 40-128 bits (8-bit aligned), got {key_size_bits}"
+    expected = rc4_cryptoapi_version_digit(key_size_bits)
+    if expected is None:
+        msg = f"no $oldoffice$ line exists for a {key_size_bits}-bit rc4-cryptoapi key (hashcat 9800 handles 40 and 128 bits only)"
         raise ValueError(msg)
-    expected = 3 if key_size_bits == _KEYSIZE_40 else 4
     if version_digit != expected:
         msg = f"version digit {version_digit} does not match {key_size_bits}-bit key (expected {expected})"
         raise ValueError(msg)
@@ -457,3 +468,123 @@ def decrypt_stream(password: str, salt: bytes, ciphertext: bytes, params: Rc4Str
         key = rc4_md5_derive_key(password, salt, block_no) if scheme is Rc4Scheme.MD5 else rc4_cryptoapi_derive_key(password, salt, params.key_bits, block_no)
         out += rc4_crypt(key, chunk)
     return bytes(out)
+
+
+# --- RC4 CryptoAPI encrypted summary stream ([MS-OFFCRYPTO] Section 2.3.5.3 / 2.3.5.4) ---
+
+# StreamDescriptorArrayOffset(4) + StreamDescriptorArraySize(4) open the stream.
+_SUMMARY_HEADER_LEN: Final = 8
+# EncryptedStreamDescriptorCount is a u32 placed directly before the descriptor array.
+_SUMMARY_COUNT_LEN: Final = 4
+# Fixed part of one EncryptedStreamDescriptor: StreamOffset(4) + StreamSize(4) +
+# Block(2) + NameSize(1) + flags(1) + Reserved2(4); StreamName follows.
+_DESCRIPTOR_FIXED_LEN: Final = 16
+_DESCRIPTOR_FLAG_STREAM: Final = 0x01  # fStream: 1 = stream, 0 = storage saved as a compound file
+_UTF16_UNIT_LEN: Final = 2
+
+
+@dataclass(frozen=True)
+class EncryptedSummaryEntry:
+    """One stream or storage carried inside an RC4 CryptoAPI encrypted summary stream.
+
+    ``data`` is the decrypted content. For a storage (``is_stream`` false) it is a
+    whole compound file, as [MS-OFFCRYPTO] Section 2.3.5.4 has the writer convert the
+    storage "into a file as specified in [MS-CFB]" before encrypting it.
+    """
+
+    name: str
+    is_stream: bool
+    data: bytes
+
+
+@dataclass(frozen=True)
+class _SummaryDescriptor:
+    """One EncryptedStreamDescriptor ([MS-OFFCRYPTO] Section 2.3.5.3), decoded."""
+
+    name: str
+    is_stream: bool
+    offset: int
+    size: int
+    block: int
+
+
+def _summary_array_location(header: bytes, stream_length: int) -> tuple[int, int]:
+    """Read and bounds-check the plaintext 8-byte header: descriptor array offset and size."""
+    if len(header) < _SUMMARY_HEADER_LEN:
+        msg = f"encrypted summary stream is {stream_length} bytes, shorter than its 8-byte header"
+        raise ValueError(msg)
+    array_offset, array_size = struct.unpack_from("<II", header, 0)
+    if array_offset < _SUMMARY_HEADER_LEN or array_size < _SUMMARY_COUNT_LEN or array_offset + array_size > stream_length:
+        msg = f"encrypted summary stream descriptor array (offset {array_offset}, size {array_size}) lies outside the {stream_length}-byte stream"
+        raise ValueError(msg)
+    return int(array_offset), int(array_size)
+
+
+def _summary_descriptors(array: bytes, data_end: int) -> list[_SummaryDescriptor]:
+    """Parse the plaintext descriptor count and array; streams must end before ``data_end``."""
+    found: list[_SummaryDescriptor] = []
+    pos = _SUMMARY_COUNT_LEN
+    for _ in range(struct.unpack_from("<I", array, 0)[0]):
+        if pos + _DESCRIPTOR_FIXED_LEN > len(array):
+            msg = "encrypted summary stream descriptor array is shorter than its entry count"
+            raise ValueError(msg)
+        offset, size, block, name_size, flags = struct.unpack_from("<IIHBB", array, pos)
+        name_end = pos + _DESCRIPTOR_FIXED_LEN + name_size * _UTF16_UNIT_LEN
+        if name_end + _UTF16_UNIT_LEN > len(array) or offset < _SUMMARY_HEADER_LEN or offset + size > data_end:
+            msg = f"encrypted summary stream entry at descriptor offset {pos} points outside the stream"
+            raise ValueError(msg)
+        name = array[pos + _DESCRIPTOR_FIXED_LEN : name_end].decode(_PW_ENCODING, errors="replace")
+        found.append(_SummaryDescriptor(name=name, is_stream=bool(flags & _DESCRIPTOR_FLAG_STREAM), offset=int(offset), size=int(size), block=int(block)))
+        pos = name_end + _UTF16_UNIT_LEN  # skip the terminating NUL
+    return found
+
+
+def decrypt_encrypted_summary(password: str, salt: bytes, key_bits: int, blob: bytes) -> bytes:
+    """Decrypt an RC4 CryptoAPI encrypted summary stream in place ([MS-OFFCRYPTO] Section 2.3.5.4).
+
+    Word and Excel name this stream ``encryption``; it holds the property-set
+    streams (and, for Excel, embeddings and a few other streams) of a document whose
+    properties are encrypted. Three independently keyed regions make it up:
+
+    * the 8-byte header (descriptor offset and size), encrypted with block 0;
+    * the descriptor count and array at that offset, encrypted with block 0 again,
+      the keystream restarting at the array;
+    * each stream or storage, encrypted as one run with the key of its own
+      ``Block`` number -- there is no 512-byte re-keying inside this stream.
+
+    Returns the stream at its original length with all three regions in plaintext;
+    :func:`read_encrypted_summary` takes that image apart. The caller must have
+    verified ``password`` already: nothing here can tell a wrong password from a
+    damaged stream.
+
+    Raises:
+        ValueError: If any offset, size or count points outside the stream.
+
+    """
+
+    def keyed(block: int, data: bytes) -> bytes:
+        return rc4_crypt(rc4_cryptoapi_derive_key(password, salt, key_bits, block), data)
+
+    header = keyed(0, blob[:_SUMMARY_HEADER_LEN])
+    array_offset, array_size = _summary_array_location(header, len(blob))
+    array = keyed(0, blob[array_offset : array_offset + array_size])
+    out = bytearray(blob)
+    out[:_SUMMARY_HEADER_LEN] = header
+    out[array_offset : array_offset + array_size] = array
+    descriptors = _summary_descriptors(array, array_offset)
+    for item in descriptors:
+        out[item.offset : item.offset + item.size] = keyed(item.block, blob[item.offset : item.offset + item.size])
+    logger.debug("encrypted summary stream: %d entries decrypted", len(descriptors))
+    return bytes(out)
+
+
+def read_encrypted_summary(plain: bytes) -> list[EncryptedSummaryEntry]:
+    """Take apart a summary stream already decrypted by :func:`decrypt_encrypted_summary`.
+
+    Raises:
+        ValueError: If any offset, size or count points outside the stream.
+
+    """
+    array_offset, array_size = _summary_array_location(plain[:_SUMMARY_HEADER_LEN], len(plain))
+    descriptors = _summary_descriptors(plain[array_offset : array_offset + array_size], array_offset)
+    return [EncryptedSummaryEntry(name=item.name, is_stream=item.is_stream, data=plain[item.offset : item.offset + item.size]) for item in descriptors]

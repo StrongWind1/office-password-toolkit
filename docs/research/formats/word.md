@@ -81,8 +81,8 @@ flowchart LR
     FIB["🔴 WordDocument stream · FibBase (32 bytes)\nwIdent (u16) = 0xA5EC\nfEncrypted (bit F, byte 10)\nfObfuscated (bit M, byte 11)\nlKey (u32 at offset 14)\nfWhichTblStm (bit G, byte 10)\nfWriteReservation (bit I, byte 11)"]
     ENCHDR["🔴 Table stream · first lKey bytes\nEncryptionVersionInfo: vMajor (u16) · vMinor (u16)\nRC4+MD5: Salt(16B) · EncryptedVerifier(16B) · EncryptedVerifierHash(16B)\nRC4 CryptoAPI: EncryptionHeader · EncryptionVerifier"]
     WRES["🟡 Table stream · SttbfAssoc index 0x11\nCleartext write-reservation password\n(UTF-16LE, max 15 chars)"]
-    DPROT["🟡 Table stream · DopBase (84 bytes)\nlKeyProtDoc (i32 at offset +72)\nfProtEnabled (bit f, byte 8)\nfLockRev (bit k, byte 5)\nfLockAtn (bit a, byte 4)\nfRevMarking (bit V, byte 4)"]
-    DPROT2["🟡 Table stream · Dop2003\nfEnforceDocProt (bit R)\niDocProtCur (3 bits S)\nfTreatLockAtnAsReadOnly (bit A)"]
+    DPROT["🟡 Table stream · DopBase (84 bytes)\nlKeyProtDoc (i32 at offset +78)\nflag dword at offset +4:\nfLockAtn (bit 20) · fProtEnabled (bit 25) · fLockRev (bit 30)"]
+    DPROT2["🟡 Table stream · Dop2003 (Dop offset +594)\nfTreatLockAtnAsReadOnly (bit 0) · fStyleLockEnforced (bit 5)\nbyte +598: fEnforceDocProt (bit 3) · iDocProtCur (bits 4-6)"]
     VBA_S["🟡 Macros storage → VBA → PROJECT stream\nDPB= (password hash or cleartext)\nCMG= (protection state)\nGC= (visibility)"]
     SIG_S["⚪ _signatures stream\nDigSigBlob → PKCS#7 SignedData"]
     IRM_S["⚪ \\0x06DataSpaces + \\0x09DRMContent\nAES-128 ECB encrypted content"]
@@ -144,7 +144,7 @@ flowchart LR
 | 🔴 Open / encrypt — RC4 + MD5 (40-bit) | `FibBase.fEncrypted=1`, `FibBase.fObfuscated=0`; `FibBase.lKey` gives the byte count of the unencrypted EncryptionHeader at the start of the Table stream. `EncryptionVersionInfo` (vMajor=0x0001, vMinor=0x0001) → 52-byte RC4 encryption header: Salt (16 bytes), EncryptedVerifier (16 bytes), EncryptedVerifierHash (16 bytes). The remainder of the Table stream, the WordDocument stream beyond offset 68, and the entire Data stream are encrypted. | RC4 encryption: key derivation uses MD5 hashing, first 5 bytes of H(password) as TruncatedHash, 336-byte IntermediateBuffer ([MS-OFFCRYPTO] §2.3.6.2). Effective key seed is 40 bits despite 128-bit RC4 key. Verification via MD5 of decrypted verifier. See [rc4-md5-legacy](../algorithms/password/rc4-md5-legacy.md). | [MS-DOC] §2.2.6.2, §2.5.2; [MS-OFFCRYPTO] §2.3.6, §2.3.6.1–2.3.6.4 |
 | 🔴 Open / encrypt — RC4 CryptoAPI + SHA-1 | `FibBase.fEncrypted=1`, `FibBase.fObfuscated=0`; `FibBase.lKey` gives the byte count of the unencrypted EncryptionHeader at the start of the Table stream. `EncryptionVersionInfo` vMajor in {0x0002, 0x0003, 0x0004}, vMinor=0x0002 → RC4 CryptoAPI encryption header ([MS-OFFCRYPTO] §2.3.5.1): EncryptionHeader (AlgID=0x6801 for RC4, AlgIDHash=0x8004 for SHA-1, KeySize 40–128 bits), EncryptionVerifier. Same streams encrypted as RC4+MD5. | RC4 CryptoAPI: key derivation is H0 = SHA-1(salt + password), Hfinal = SHA-1(H0 + blockNumber), no iteration ([MS-OFFCRYPTO] §2.3.5.2). Verification via SHA-1 of decrypted verifier. When RC4 CryptoAPI is used and `fDocProps` is set in `EncryptionHeader.Flags`, the `\0x05SummaryInformation` and `\0x05DocumentSummaryInformation` streams are also encrypted. See [rc4-cryptoapi-sha1](../algorithms/password/rc4-cryptoapi-sha1.md). | [MS-DOC] §2.2.6.3, §2.5.2; [MS-OFFCRYPTO] §2.3.5, §2.3.5.1–2.3.5.6 |
 | 🟡 Modify / write-reservation | Table stream `SttbfAssoc` string index **0x11** stores the write-reservation password **in cleartext** (UTF-16LE, max 15 chars); `FibBase.fWriteReservation=1` (bit I at byte offset 11 of the WordDocument stream) signals its presence. The `SttbfAssoc` location is given by `FibRgFcLcb97.fcSttbfAssoc` / `lcbSttbfAssoc` in the Table stream. | No cryptographic protection whatsoever; the password is stored in the clear per [MS-OFFCRYPTO] §2.4.2.1: "Binary documents that conform to [MS-DOC] MUST store the write protection password in the file in plaintext." [MS-DOC] §4.2: "The write-reservation password is embedded in cleartext in the file." | [MS-OFFCRYPTO] §2.4.2.1; [MS-DOC] §2.9.276, §2.5.2, §4.2 |
-| 🟡 Restrict editing / document protection | Table stream `DopBase.lKeyProtDoc` (signed 32-bit integer at byte offset +72 within the 84-byte DopBase structure) holds the password verifier. Protection mode set by: `DopBase.fProtEnabled` (forms-only editing), `DopBase.fLockRev` (tracked changes locked on), `DopBase.fLockAtn` (comments or read-only per `Dop2003.fTreatLockAtnAsReadOnly`), `DopBase.fRevMarking` (revision tracking active). `Dop2003.fEnforceDocProt` + `Dop2003.iDocProtCur` extend the mode set (ProtectOff=0, ProtectRevMark=1/tracked changes, ProtectAnnot=2/comments, ProtectForm=3/forms, NoRestrictions=7). Section-level form protection can be overridden by `sprmSFProtected` (sprm 0x3006). | `lKeyProtDoc` is a 32-bit hash derived from `CreatePasswordVerifier_Method2` ([MS-OFFCRYPTO] §2.3.7.4). The spec explicitly states these protections are advisory: "[MS-DOC] §2.7.2: 'These restrictions are used to prevent unintentional changes to all or part of a document. Because this protection does not encrypt the document, malicious applications can circumvent its use. This protection is not intended as a security feature and can be ignored.'" See [xor-obfuscation](../algorithms/password/xor-obfuscation.md) for shared verifier derivation. | [MS-DOC] §2.7.2 (DopBase), §2.7.7 (Dop2003), §2.6.4 (sprmSFProtected); [MS-OFFCRYPTO] §2.3.7.4 |
+| 🟡 Restrict editing / document protection | Table stream `DopBase.lKeyProtDoc` (signed 32-bit integer at byte offset +78 within the 84-byte DopBase structure) holds the password verifier; it is 0 when the protection has no password. The restriction itself is stated by flags, not by the verifier: `DopBase.fProtEnabled` (forms-only editing), `DopBase.fLockRev` (tracked changes locked on), `DopBase.fLockAtn` (comments, or read-only per `Dop2003.fTreatLockAtnAsReadOnly`). `DopBase.fRevMarking` only says that revision tracking is on and is not a protection flag. `Dop2003.fEnforceDocProt` + `Dop2003.iDocProtCur` restate the enforced mode for Word 2003 and later (0 = tracked changes, 1 = comments, 2 = forms, 3 = read-only, 7 = no restrictions), and `Dop2003.fStyleLockEnforced` enforces formatting restrictions. Real files exist that hold a verifier in `lKeyProtDoc` while no flag is set; such a document is not restricted. Section-level form protection can be overridden by `sprmSFProtected` (sprm 0x3006). | `lKeyProtDoc` is a 32-bit hash derived from `CreatePasswordVerifier_Method2` ([MS-OFFCRYPTO] §2.3.7.4). The spec explicitly states these protections are advisory: "[MS-DOC] §2.7.2: 'These restrictions are used to prevent unintentional changes to all or part of a document. Because this protection does not encrypt the document, malicious applications can circumvent its use. This protection is not intended as a security feature and can be ignored.'" See [xor-obfuscation](../algorithms/password/xor-obfuscation.md) for shared verifier derivation. | [MS-DOC] §2.7.2 (DopBase), §2.7.7 (Dop2003), §2.6.4 (sprmSFProtected); [MS-OFFCRYPTO] §2.3.7.4 |
 | 🟡 VBA project lock | `Macros` storage (OLE) → `VBA` storage → `PROJECT` stream: `CMG=` (ProjectProtectionState, [MS-OVBA] §2.3.1.15), `DPB=` (ProjectPassword, [MS-OVBA] §2.3.1.16), `GC=` (ProjectVisibilityState, [MS-OVBA] §2.3.1.17); each value is obfuscated via the VBA Data Encryption algorithm. `DPB` stores a SHA-1 password hash (29-byte Hash Data Structure) or a plaintext password, obfuscated. When the hash form is used, `ProjectId.ProjectCLSID` MUST be `{00000000-0000-0000-0000-000000000000}`. | DPB obfuscation ([MS-OVBA] §2.4.3): three seed bytes + XOR-based encryption. The actual password hash uses SHA-1 via the Hash Data Structure ([MS-OVBA] §2.4.4). See [vba-project-password](../algorithms/password/vba-project-password.md). | [MS-OVBA] §2.3.1.15–2.3.1.17, §2.4.3, §2.4.4 |
 | ⚪ Digital signature | `_signatures` stream in root storage: CryptoAPI Digital Signature (MD5-based signing, [MS-OFFCRYPTO] §2.5.1.5). Hash generated by recursively traversing OLE streams/storages excluding `\0x06DataSpaces`, `_signatures`, `\0x09DRMContent`. `_xmlsignatures` storage: xmldsig format per [MS-OFFCRYPTO] §2.5.2–2.5.3 (also applicable to binary documents). | CryptoAPI: MD5 hash + RSA signature. Xmldsig: XML-Signature Syntax [XMLDSig] with optional XAdES extensions. | [MS-OFFCRYPTO] §2.5.1–2.5.3 |
 | ⚪ IRM / RMS | `\0x06DataSpaces` with `0x09DRMTransform` transform (TransformID `{C73DFACD-061F-43B0-8B64-0C620D2A8B50}`); protected content in `\0x09DRMContent` stream. | AES-128, 16-byte block, ECB mode, IV of all zeros. Content key from the end-user license, encrypted per-user via RMS certificate (RSA) per [MS-RMPR]. | [MS-OFFCRYPTO] §2.2.1–2.2.10, §2.2.3 |
@@ -204,17 +204,20 @@ What Python code needs to extract for each gate — field names, types, location
 #### 🟡 Document Protection — .doc binary
 
 - **Location:** Table stream, `DopBase` structure (84 bytes, located at `FibRgFcLcb97.fcDop`)
-- **Gate active when:** any of `fProtEnabled`, `fLockRev`, `fLockAtn` is 1, AND `lKeyProtDoc` ≠ 0
+- **Gate active when:** any of `fProtEnabled`, `fLockRev`, `fLockAtn` is 1, or (in a Dop2003) `fEnforceDocProt` is 1 with `iDocProtCur` other than 7, or `fStyleLockEnforced` is 1. `lKeyProtDoc` may be 0: protection without a password is still protection.
 - **Extract:**
-  - `fProtEnabled` — bit f (bit 5) of the u8 at DopBase byte offset +8 (within the flags dword at bit position 101)
-  - `fLockRev` — bit k (bit 5) of the u8 at DopBase byte offset +5 (within the flags dword at bit position 42)
-  - `fLockAtn` — bit a (bit 0) of the u8 at DopBase byte offset +4 (within the flags dword at bit position 32)
-  - `fRevMarking` — bit V (bit 5) of the u8 at DopBase byte offset +4 (within the flags dword at bit position 37)
-  - `lKeyProtDoc` — i32 LE at DopBase byte offset +72
-- **Also extract from Dop2003 (if present):**
-  - `fTreatLockAtnAsReadOnly` — bit A (first bit of the Dop2003 extension flags)
-  - `fEnforceDocProt` — bit R
-  - `iDocProtCur` — 3-bit field S (values: 0=TrackedChanges, 1=Comments, 2=Forms, 3=ReadOnly, 7=NoRestrictions)
+  - the flag dword — u32 LE at DopBase byte offset +4
+  - `fLockAtn` — bit a = bit 20 of that dword
+  - `fProtEnabled` — bit f = bit 25 of that dword
+  - `fLockRev` — bit k = bit 30 of that dword
+  - `fRevMarking` — bit V = bit 15 of that dword (tracking is on; not a protection flag)
+  - `lKeyProtDoc` — i32 LE at DopBase byte offset +78
+- **Also extract from Dop2003 (present when `lcbDop` ≥ 616):**
+  - the first Dop2003 flag dword — u32 LE at Dop byte offset +594
+  - `fTreatLockAtnAsReadOnly` — bit A = bit 0 of that dword
+  - `fStyleLock` — bit B = bit 1; `fStyleLockEnforced` — bit F = bit 5; `fFakeLockAtn` — bit G = bit 6
+  - `fEnforceDocProt` — bit R = bit 3 of the byte at Dop offset +598
+  - `iDocProtCur` — 3-bit field S = bits 4–6 of the same byte (values: 0=TrackedChanges, 1=Comments, 2=Forms, 3=ReadOnly, 7=NoRestrictions)
 
 #### 🟡 Write Reservation — .docx OOXML
 
@@ -307,7 +310,7 @@ The DopBase is the base portion of the Dop (Document Properties) structure. It c
 |---|---|---|---|
 | 0 | 2 | flags + fpc + unused4 | Bits: A(fFacingPages), B(unused1), C(fPMHMainDoc), D(unused2 2b), fpc(2b), E(unused3), unused4(8b) |
 | 2 | 2 | rncFtn + nFtn | Bits: F(rncFtn 2b), nFtn(14b) |
-| 4 | 4 | flags dword 1 | Bits 0–31 (G through l): **bit 19 = fRevMarking (V)**, **bit 24 = fLockAtn (a)**, **bit 29 = fProtEnabled (f)**, **bit 33 = fLockVbaProj (j)**, **bit 34 = fLockRev (k)** |
+| 4 | 4 | flags dword 1 | Bits 0–31 (G through l, one bit each): bit 13 = fFormNoFields (T), bit 15 = fRevMarking (V), **bit 20 = fLockAtn (a)**, **bit 25 = fProtEnabled (f)**, bit 29 = fLockVbaProj (j), **bit 30 = fLockRev (k)** |
 | 8 | 2 | `copts60` | Compatibility options |
 | 10 | 2 | `dxaTab` | Default tab stop interval (twips) |
 | 12 | 2 | `cpgWebOpt` | Code page for HTML save |
@@ -323,27 +326,28 @@ The DopBase is the base portion of the Dop (Document Properties) structure. It c
 | 42 | 4 | `cCh` | Character count excluding whitespace |
 | 46 | 2 | `cPg` | Page count |
 | 48 | 4 | `cParas` | Paragraph count |
-| 52 | 4 | endnote flags + permission flags | Bits: m(rncEdn 2b), nEdn(14b), epc(2b), n(unused14 4b), o(unused15 4b), p–u(6 flag bits) |
+| 52 | 2 | `rncEdn` + `nEdn` | Bits: m(rncEdn 2b), nEdn(14b) |
+| 54 | 2 | `epc` + form flags | Bits: epc(2b), n(unused14 4b), o(unused15 4b), p–u(6 flag bits) |
 | 56 | 4 | `cLines` | Line count |
 | 60 | 4 | `cWordsWithSubdocs` | Word count including subdocuments |
 | 64 | 4 | `cChWithSubdocs` | Character count including subdocuments |
 | 68 | 2 | `cPgWithSubdocs` | Page count including subdocuments |
-| 70 | 4 | `cParasWithSubdocs` | Paragraph count including subdocuments (first 2 bytes) |
-| **72** | **4** | **`lKeyProtDoc`** | **i32 LE — password verifier for document protection (fLockRev, fProtEnabled, fLockAtn). 0 = no password. Derived via CreatePasswordVerifier_Method2 ([MS-OFFCRYPTO] §2.3.7.4).** |
-| 76 | 4 | `cLinesWithSubdocs` (2 bytes) + view/zoom flags | `cLinesWithSubdocs` (2 bytes at +76), then v(wvkoSaved 3b), pctWwdSaved(9b), w(zkSaved 2b), x(unused16 1b), y(iGutterPos 1b) |
-| 80 | 4 | (tail of view/zoom flags) | Continuation of the bitfield ending at byte 83 |
+| 70 | 4 | `cParasWithSubdocs` | Paragraph count including subdocuments |
+| 74 | 4 | `cLinesWithSubdocs` | Line count including subdocuments |
+| **78** | **4** | **`lKeyProtDoc`** | **i32 LE — password verifier for document protection (fLockRev, fProtEnabled, fLockAtn). 0 = no password. Derived via CreatePasswordVerifier_Method2 ([MS-OFFCRYPTO] §2.3.7.4).** |
+| 82 | 2 | view/zoom flags | v(wvkoSaved 3b), pctWwdSaved(9b), w(zkSaved 2b), x(unused16 1b), y(iGutterPos 1b); 0x0321 = print-layout view at 100% zoom in a typical document |
 
 **Protection-relevant flags in the flags dword (offset 4, bytes 4–7):**
 
-The 32-bit flags dword at offset 4 contains 26 single-bit flags labeled G through l in the spec. The protection-relevant bits and their byte/bit positions within this dword are:
+The 32-bit flags dword at offset 4 contains 32 single-bit flags labeled G through l in the spec (G = bit 0 … Z = bit 19, a = bit 20 … l = bit 31). The protection-relevant bits and their byte/bit positions are:
 
 | Bit within dword | Flag | Byte offset | Bit in byte | Description |
 |---|---|---|---|---|
-| 19 | `fRevMarking` (V) | 6 | 3 | 1 = tracking revisions is active |
-| 24 | `fLockAtn` (a) | 7 | 0 | 1 = comment protection (or read-only if `Dop2003.fTreatLockAtnAsReadOnly=1`). When 1, `fLockRev` MUST be 0. |
-| 29 | `fProtEnabled` (f) | 7 | 5 | 1 = form-field-only editing in protected sections. When 1, `fLockAtn` and `fLockRev` SHOULD be 0. |
-| 33 | `fLockVbaProj` (j) | — | — | 1 = VBA project locked (note: this is in the second flags dword at offset 4, which is a 32-bit value spanning bytes 4–7; bit 33 is actually in the adjacent flags — see spec bit diagram) |
-| 34 | `fLockRev` (k) | — | — | 1 = revision tracking locked on; `fRevMarking` MUST also be 1. When 1, `fLockAtn` MUST be 0. |
+| 15 | `fRevMarking` (V) | 5 | 7 | 1 = tracking revisions is active. Not a protection flag. |
+| 20 | `fLockAtn` (a) | 6 | 4 | 1 = comment protection (or read-only if `Dop2003.fTreatLockAtnAsReadOnly=1`). When 1, `fLockRev` MUST be 0. |
+| 25 | `fProtEnabled` (f) | 7 | 1 | 1 = form-field-only editing in protected sections. When 1, `fLockAtn` and `fLockRev` SHOULD be 0. |
+| 29 | `fLockVbaProj` (j) | 7 | 5 | 1 = VBA project locked |
+| 30 | `fLockRev` (k) | 7 | 6 | 1 = revision tracking locked on; `fRevMarking` MUST also be 1. When 1, `fLockAtn` MUST be 0. |
 
 **Exclusivity constraints** [MS-DOC] §2.7.2: when `fProtEnabled=1`, both `fLockAtn` and `fLockRev` SHOULD be 0; when `fLockRev=1`, `fLockAtn` MUST be 0 and `fProtEnabled` SHOULD be 0; when `fLockAtn=1`, `fLockRev` MUST be 0 and `fProtEnabled` SHOULD be 0. Per product behavior notes <164>–<167>, Word 97 through Office Word 2003 allowed violations of these SHOULD constraints.
 
