@@ -52,18 +52,18 @@ This produces 70 producible cipher × hash combinations, of which hashcat covers
 
 ## Protection gates
 
-Office 2010 uses the same ISO write-protection verifier as Office 2007, but the default protection hash is still **SHA-1** (not SHA-512 — that default changes in Office 2013). This means the most common Office 2010 protection hash has no hashcat 25300 mode.
+Office 2010 protects documents the same way Office 2007 does: Excel 2010 still writes the 16-bit legacy verifier by default, and Word and PowerPoint 2010 write a salted hash (SHA-1 by default) in the CryptoAPI attribute spelling. The `algorithmName` spelling with SHA-512 becomes Excel's default in Office 2013. None of the Office 2010 defaults has a hashcat mode.
 
 | Gate | Where | Recovery | Verifier | Note |
 |---|---|---|---|---|
-| Sheet protection | `xl/worksheets/sheetN.xml` `<sheetProtection>` | `STRIP` | ISO SHA-1 (default) | 25300 rejects SHA-1 |
-| Workbook protection | `xl/workbook.xml` `<workbookProtection>` | `STRIP` | ISO SHA-1 | |
-| Shared revisions | `xl/workbook.xml` `<workbookProtection revisions*>` | `STRIP` | ISO SHA-1 | |
-| Write-reservation (modify) | `xl/workbook.xml` `<fileSharing>` | `STRIP` | ISO SHA-1 | |
-| Allow-edit-ranges | `xl/worksheets/sheetN.xml` `<protectedRange>` | `STRIP` | ISO SHA-1 | |
-| Restrict editing | `word/settings.xml` `<w:documentProtection>` | `STRIP` | ISO SHA-1 or Word 2007 crypt* | |
-| Modify (Word) | `word/settings.xml` `<w:writeProtection>` | `STRIP` | ISO SHA-1 or crypt* | |
-| Modify (PowerPoint) | `ppt/presentation.xml` `<p:modifyVerifier>` | `STRIP` | ISO SHA-1 | |
+| Sheet protection | `xl/worksheets/sheetN.xml` `<sheetProtection password=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier (default) | any colliding password unlocks it |
+| Workbook protection | `xl/workbook.xml` `<workbookProtection workbookPassword=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier | |
+| Shared revisions | `xl/workbook.xml` `<workbookProtection revisionsPassword=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier | |
+| Write-reservation (modify) | `xl/workbook.xml` `<fileSharing reservationPassword=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier | |
+| Allow-edit-ranges | `xl/worksheets/sheetN.xml` `<protectedRange password=...>` | `COLLIDE` / `STRIP` | 16-bit legacy verifier | |
+| Restrict editing | `word/settings.xml` `<w:documentProtection>` | `STRIP` | salted hash over Word's legacy 32-bit key (kdf `crypt`), `crypt*` spelling | no hashcat mode |
+| Modify (Word) | `word/settings.xml` `<w:writeProtection>` | `STRIP` | plain ISO hash of the password (kdf `iso`), `crypt*` spelling | no hashcat mode for SHA-1 |
+| Modify (PowerPoint) | `ppt/presentation.xml` `<p:modifyVerifier>` | `STRIP` | plain ISO hash of the password, `cryptAlgorithmSid` spelling | no hashcat mode for SHA-1 |
 | VBA project lock | `vbaProject.bin` `PROJECT` stream `DPB` | `STRIP` / `CRACK` | SHA-1 or cleartext | hashcat 110 |
 | Digital signature | `_xmlsignatures/` parts | `NONE` | public-key | Not password-recoverable |
 
@@ -73,7 +73,7 @@ Office 2010 uses the same ISO write-protection verifier as Office 2007, but the 
 |---|---|---|---|
 | Open (Agile SHA-1/AES-128, default) | `CRACK` | 9500 | `opt advanced extract` / `opt advanced decrypt` |
 | Open (non-default agile tuple) | `CRACK` | — | `opt advanced extract --format opt` |
-| Sheet / Workbook / Modify / Range / Revisions (ISO SHA-1) | `STRIP` | — (25300 rejects SHA-1) | `opt advanced bypass` / `opt advanced extract --format opt` |
+| Sheet / Workbook / Modify / Range / Revisions (Excel, 16-bit legacy verifier) | `COLLIDE` / `STRIP` | — | `opt advanced bypass` |
 | Restrict editing (Word 2007 crypt*) | `STRIP` | — | `opt advanced bypass` |
 | VBA project lock | `STRIP` | 110 | `opt advanced bypass` / `opt advanced extract` |
 | Digital signature | `NONE` | — | `opt advanced bypass --remove-signatures` |

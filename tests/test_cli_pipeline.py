@@ -357,3 +357,30 @@ class TestOneNoteTableOfContents:
         result = runner.invoke(cli.app, ["info", str(toc)])
         assert result.exit_code == EXIT_OK
         assert "No protection" in result.stderr
+
+
+# --- detail: verifiers stored on protection that is switched off ---------------
+
+
+def test_detail_lists_a_verifier_left_on_switched_off_protection(tmp_path: Path):
+    """A sheet whose lock is off is not protected, but the hash of its old password is still in the file."""
+    source = _CORPUS / "protected" / "p-xlsx-sheet00-2016.xlsx"
+    path = tmp_path / "switched-off.xlsx"
+    with zipfile.ZipFile(source) as zin, zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "xl/worksheets/sheet1.xml":
+                assert data.count(b' sheet="1"') == 1
+                data = data.replace(b' sheet="1"', b' sheet="0"')
+            zout.writestr(info.filename, data)
+
+    summary = runner.invoke(cli.app, ["info", str(path)])
+    assert summary.exit_code == EXIT_OK
+    assert "No protection" in summary.stderr
+    assert summary.stdout.strip() == ""
+
+    detail = runner.invoke(cli.app, ["advanced", "detail", str(path)])
+    assert detail.exit_code == EXIT_OK
+    text = " ".join(detail.stderr.split())
+    assert "gates: none present" in text
+    assert "not enforced (switched off); stored verifier: $office-protect$" in text

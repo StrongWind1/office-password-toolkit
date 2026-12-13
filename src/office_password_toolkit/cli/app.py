@@ -66,6 +66,7 @@ from office_password_toolkit.formats import handler_for
 from office_password_toolkit.formats.base import HandlerNotImplementedError
 from office_password_toolkit.models import (
     ContainerKind,
+    Gate,
     GateType,
     HashScheme,
     Product,
@@ -79,7 +80,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from office_password_toolkit.formats.base import FormatHandler
-    from office_password_toolkit.models import DetectResult, ExtractedHash, Gate
+    from office_password_toolkit.models import DetectResult, ExtractedHash
 
 # --- Module logger -----------------------------------------------------------
 # The ``opt`` logger is the single channel for debug-mode diagnostics.  The
@@ -291,6 +292,7 @@ _STRIPPABLE_RECOVERIES: Final[frozenset[RecoveryClass]] = frozenset(
 _BYPASS_RECOVERIES: Final[frozenset[RecoveryClass]] = frozenset({RecoveryClass.BYPASS, RecoveryClass.STRIP, RecoveryClass.COLLIDE})
 _NOT_REWRITABLE: Final = "this kind of protection cannot be rewritten for this file type yet"
 _BARE_LABEL: Final = "no password"
+_UNNAMED_HASH_LABEL: Final = ("password hash", "password hashes")  # a hash no hashcat mode names
 _NAME_COLUMN_LIMIT: Final = 60
 
 # Byte-order marks a wordlist may start with, and the codec that consumes each.
@@ -562,7 +564,7 @@ def _gate_secret_label(gate: Gate) -> tuple[str, str]:
     """Say what a protection gate stores, as (singular, plural)."""
     if gate.scheme is not None:
         name = _SCHEME_HUMAN_NAMES.get(gate.scheme, "") if gate.hashcat_mode is not None else ""
-        return (f"{name} hash", f"{name} hashes") if name else ("password hash", "password hashes")
+        return (f"{name} hash", f"{name} hashes") if name else _UNNAMED_HASH_LABEL
     if gate.recovery is RecoveryClass.COLLIDE:
         return ("weak verifier", "weak verifiers")
     return (_BARE_LABEL, _BARE_LABEL)
@@ -600,7 +602,9 @@ def _describe_protection_gates(gates: list[Gate]) -> list[str]:
         else:
             desc = singular
             label = _gate_secret_label(group[0])[0]
-            if label != _BARE_LABEL:
+            if label == _UNNAMED_HASH_LABEL[0]:
+                desc += f" ({label})"  # "Modify password (password)" would say nothing
+            elif label != _BARE_LABEL:
                 desc += f" ({label.removesuffix(' hash')})"
 
         all_strippable = all(g.recovery in _STRIPPABLE_RECOVERIES for g in group)
@@ -2143,6 +2147,13 @@ def adv_verify(
 
 
 # --- advanced detail ---------------------------------------------------------
+def _inactive_verifiers(handler: FormatHandler, path: Path) -> list[Gate]:
+    """Return the verifiers a handler finds on switched-off protection (only OOXML packages can hold them)."""
+    reader = getattr(handler, "inactive_verifiers", None)
+    found = reader(path) if reader is not None else []
+    return [gate for gate in found if isinstance(gate, Gate)]
+
+
 @advanced_app.command(name="detail")
 @_fail_on_unreadable
 def adv_detail(path: _InputFile) -> None:
@@ -2174,7 +2185,6 @@ def adv_detail(path: _InputFile) -> None:
 
     if not gates:
         _err.print("[green]gates: none present[/]")
-        return
 
     # Print each gate with full detail to stderr.
     for gate in gates:
@@ -2182,6 +2192,11 @@ def adv_detail(path: _InputFile) -> None:
         where = f" [dim]@ {gate.where}[/]" if gate.where else ""
         note = f" [dim]-- {gate.note}[/]" if gate.note else ""
         _err.print(f"[cyan]{gate.display_name}[/]: [bold]{gate.recovery.value}[/]{mode}{where}{note}")
+
+    # Verifiers left on protection that is switched off: not gates, but a stored password hash all the same.
+    for gate in _inactive_verifiers(handler, path):
+        where = f" [dim]@ {gate.where}[/]" if gate.where else ""
+        _err.print(f"[dim]{gate.display_name}: {gate.note}[/]{where}")
 
 
 # ==========================================================================

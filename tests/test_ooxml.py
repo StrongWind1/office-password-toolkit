@@ -1,15 +1,17 @@
 """Corpus-driven tests for the OOXML/OPC handler.
 
 Proves gate enumeration, 25300/110 hash extraction, and the strip/bypass path
-against the real protected files in ``tests/corpus/protected`` plus synthetic
-fixtures for the two paths the corpus does not cover (a VBA-locked project and a
-binary ``.xlsb`` BIFF12 record).
+against the real protected files in ``tests/corpus/protected``. The ``.xlsb``
+record tests use records lifted from real workbooks; the record kinds no corpus
+file carries (a revisions hash, a named write-reservation user) are built to the
+[MS-XLSB] layouts.
 """
 
 from __future__ import annotations
 
 import base64
 import io
+import json
 import re
 import zipfile
 from pathlib import Path
@@ -17,7 +19,7 @@ from pathlib import Path
 import olefile
 import pytest
 
-from office_password_toolkit.crypto import vba
+from office_password_toolkit.crypto import protection, vba
 from office_password_toolkit.formats import ooxml
 from office_password_toolkit.formats.ooxml import OoxmlHandler, _biff12_record_ids, _scan_biff12
 from office_password_toolkit.models import GateType
@@ -142,12 +144,32 @@ def test_legacy_word_dialect_emits_doc_protect(handler: OoxmlHandler) -> None:
     assert "*crypt*" in hashes[0].value
 
 
-def test_legacy_word_writeprotection_emits_doc_protect(handler: OoxmlHandler) -> None:
-    # testWORD_docSecurity.docx carries the crypt* dialect on <w:writeProtection> (sid 14).
+def test_word_writeprotection_is_the_plain_iso_kdf(handler: OoxmlHandler) -> None:
+    # <w:writeProtection> stores the ISO hash of the password itself, even when it is
+    # spelled with cryptAlgorithmSid / w:salt / w:hash. testWORD_docSecurity.docx
+    # (sid 14 = SHA-512) must therefore carry the iso token, never crypt, and the
+    # salt and hash must be the ones in word/settings.xml.
+    settings = _read_part(CORPUS / "testWORD_docSecurity.docx", "word/settings.xml")
+    tag = re.search(r"<w:writeProtection\b[^>]*>", settings).group(0)
+    salt = base64.b64decode(_attr(tag, "w:salt"))
+    digest = base64.b64decode(_attr(tag, "w:hash"))
+    spin = _attr(tag, "w:cryptSpinCount")
+
     hashes = [h for h in handler.extract(CORPUS / "testWORD_docSecurity.docx") if h.gate is GateType.MODIFY]
     assert len(hashes) == 1
-    assert hashes[0].value.startswith("$office-protect$*")
-    assert "*crypt*" in hashes[0].value
+    assert hashes[0].opt_value == f"$office-protect$*sha512*iso*{spin}*{salt.hex()}*{digest.hex()}"
+    assert "*crypt*" not in hashes[0].value
+
+
+def test_word_writeprotection_line_verifies_with_the_real_password(handler: OoxmlHandler) -> None:
+    # p-docx-modify-2016.docx was saved by Word 2016 with the modify password Modify1234_.
+    passwords = json.loads((CORPUS.parent / "passwords.json").read_text())
+    name = "p-docx-modify-2016.docx"
+    hashes = [h for h in handler.extract(CORPUS / name) if h.gate is GateType.MODIFY]
+    assert len(hashes) == 1
+    _, hash_name, kdf, spin, salt_hex, digest_hex = hashes[0].opt_value.split("*")
+    assert kdf == "iso"
+    assert protection.verify(passwords[f"protected/{name}"], bytes.fromhex(salt_hex), int(spin), hash_name, bytes.fromhex(digest_hex))
 
 
 # --- bypass: strips the element, leaves the input byte-identical, stays a valid zip ---
@@ -294,7 +316,7 @@ def test_vba_bypass_clears_lock(handler: OoxmlHandler, tmp_path: Path) -> None:
     ole = olefile.OleFileIO(io.BytesIO(blob))
     text = ole.openstream("PROJECT").read().decode("latin-1")
     ole.close()
-    assert ooxml._vba_locked(ooxml._ini_value(text, "CMG"), ooxml._ini_value(text, "DPB")) is False
+    assert not vba.read_project_protection(text.encode("latin-1")).locked
 
 
 # --- .xlsb BIFF12 record walk ([MS-XLSB] Section 2.1.4) ---
@@ -322,11 +344,12 @@ def test_biff12_unparseable_body_keeps_gate() -> None:
     assert findings[0].hash_line is None
 
 
-# --- Synthetic .xlsb protection records ([MS-XLSB] Section 2.5.80 IsoPasswordData) ---
-# No real corpus .xlsb carries a plaintext protection record (protected_passtika.xlsb
-# is document-open encrypted), so these records are constructed byte-for-byte per the
-# spec and cross-checked against the hashcat 25300 self-test vector (password "hashcat")
-# and the iso-protection-hash.md Section 7 SHA-1 vector for the same salt/password.
+# --- .xlsb protection records ([MS-XLSB] Section 2.4 / Section 2.5.80 IsoPasswordData) ---
+# The sheet-protection tests run on the record pairs of real workbooks and check the
+# emitted hash against the password the workbook was protected with. The remaining
+# record kinds have no corpus sample with a hash in every field, so those are built
+# per the spec from the hashcat 25300 self-test vector (password "hashcat") and the
+# SHA-1 digest of the same salt/password.
 
 _XLSB_SALT_B64 = "876MLoKTq42+/DLp415iZQ=="
 _XLSB_SHA512_B64 = "TNDvpvYyvlSUy97UOLKNhXynhUDDA7H8kLql0ISH5SxcP6hbthdjaTo4Z3/MU0dcR2SAd+AduYb3TB5CLZ8+ow=="
@@ -371,25 +394,50 @@ def _biff12_frame(record_id: int, body: bytes) -> bytes:
     return header + bytes(size) + body
 
 
+_SHEET_PASSWORD = "Sheet1234_"  # the password both real workbooks below were protected with
+
+
+def _real_sheet_records(name: str) -> bytes:
+    """Lift the BrtSheetProtectionIso (678) / BrtSheetProtection (535) pair out of a real worksheet part."""
+    with zipfile.ZipFile(CORPUS / name) as zf:
+        part = zf.read("xl/worksheets/sheet1.bin")
+    pair = [(record_id, body) for record_id, body in ooxml._biff12_records(part) if record_id in (678, 535)]
+    assert [record_id for record_id, _ in pair] == [678, 535]  # the Iso record is immediately followed by its sibling
+    return b"".join(_biff12_frame(record_id, body) for record_id, body in pair)
+
+
 def test_biff12_sheet_protection_iso_25300() -> None:
-    # BrtSheetProtectionIso (678): dwSpinCount + 16 Boolean DWORDs + IsoPasswordData.
-    salt = base64.b64decode(_XLSB_SALT_B64)
-    digest = base64.b64decode(_XLSB_SHA512_B64)
-    body = (100000).to_bytes(4, "little") + b"\x00" * 64 + _ipd(digest, salt, "SHA-512")
-    findings = _scan_biff12(_biff12_frame(678, body), "xl/worksheets/sheet1.bin")
-    assert [f.gate for f in findings] == [GateType.PROTECT_SHEET]
+    # Excel 2016 record pair: SHA-512, spinCount 100000, 16-byte salt -> hashcat 25300.
+    findings = _scan_biff12(_real_sheet_records("p-xlsb-sheet00-2016.xlsb"), "xl/worksheets/sheet1.bin")
+    assert [f.gate for f in findings] == [GateType.PROTECT_SHEET]  # the pair is one gate, not two
     assert findings[0].hashcat_mode == 25300
-    assert findings[0].hash_line == _XLSB_25300
+    prefix, spin, salt_b64, digest_b64 = findings[0].hash_line.rsplit("$", 3)
+    assert prefix == "$office$2016$0"
+    assert protection.verify(_SHEET_PASSWORD, base64.b64decode(salt_b64), int(spin), "SHA-512", base64.b64decode(digest_b64))
 
 
 def test_biff12_sheet_protection_iso_generalized_sha1() -> None:
-    # SHA-1 in a .xlsb record -> generalized $office-protect$ line (no hashcat mode).
-    salt = base64.b64decode(_XLSB_SALT_B64)
-    digest = base64.b64decode(_XLSB_SHA1_B64)
-    body = (100000).to_bytes(4, "little") + b"\x00" * 64 + _ipd(digest, salt, "SHA-1")
-    findings = _scan_biff12(_biff12_frame(678, body), "xl/worksheets/sheet1.bin")
+    # Excel 2010 record pair with a SHA-1 hash -> generalized $office-protect$ line (no hashcat mode).
+    findings = _scan_biff12(_real_sheet_records("xlsb-protect-sheet-iso-sha1-sdefault-2010.xlsb"), "xl/worksheets/sheet1.bin")
+    assert [f.gate for f in findings] == [GateType.PROTECT_SHEET]
     assert findings[0].hashcat_mode is None
-    assert findings[0].hash_line == _XLSB_GENERALIZED_SHA1
+    _, hash_name, kdf, spin, salt_hex, digest_hex = findings[0].hash_line.split("*")
+    assert (hash_name, kdf) == ("sha1", "iso")
+    assert protection.verify(_SHEET_PASSWORD, bytes.fromhex(salt_hex), int(spin), "SHA-1", bytes.fromhex(digest_hex))
+
+
+def test_biff12_sheet_hash_on_an_unlocked_sheet_is_not_a_gate() -> None:
+    # The same real record pair with fLocked cleared in both records: the hash is still
+    # stored, but [MS-XLSB] 2.4.794 makes fLocked the switch, so nothing is protected.
+    with zipfile.ZipFile(CORPUS / "p-xlsb-sheet00-2016.xlsb") as zf:
+        part = zf.read("xl/worksheets/sheet1.bin")
+    pair = {record_id: bytearray(body) for record_id, body in ooxml._biff12_records(part) if record_id in (678, 535)}
+    assert pair[678][4:8] == (1).to_bytes(4, "little") and pair[535][2:6] == (1).to_bytes(4, "little")
+    pair[678][4:8] = bytes(4)  # BrtSheetProtectionIso.fLocked follows dwSpinCount
+    pair[535][2:6] = bytes(4)  # BrtSheetProtection.fLocked follows protpwd
+    records = _biff12_frame(678, bytes(pair[678])) + _biff12_frame(535, bytes(pair[535]))
+    assert _scan_biff12(records, "xl/worksheets/sheet1.bin") == []
+    assert len(ooxml._analyze_biff12(records, "xl/worksheets/sheet1.bin").inactive) == 1
 
 
 def test_biff12_file_sharing_iso_username_prefix() -> None:
@@ -402,17 +450,34 @@ def test_biff12_file_sharing_iso_username_prefix() -> None:
     assert findings[0].hash_line == _XLSB_25300
 
 
-def test_biff12_book_protection_iso_two_blocks() -> None:
-    # BrtBookProtectionIso (677): dwBookSpinCount + dwRevSpinCount + wFlags(2) + two blocks.
+def _book_protection_pair(flags: int) -> bytes:
+    """BrtBookProtectionIso (677) with a hash in both blocks, followed by its mandatory BrtBookProtection (534).
+
+    677: dwBookSpinCount + dwRevSpinCount + wFlags(2) + two IsoPasswordData blocks.
+    534: protpwdBook = protpwdRev = 0 and the same wFlags ([MS-XLSB] 2.4.312).
+    """
     salt = base64.b64decode(_XLSB_SALT_B64)
     sha512 = base64.b64decode(_XLSB_SHA512_B64)
     sha1 = base64.b64decode(_XLSB_SHA1_B64)
-    body = (100000).to_bytes(4, "little") + (100000).to_bytes(4, "little") + b"\x03\x00" + _ipd(sha512, salt, "SHA-512") + _ipd(sha1, salt, "SHA-1")
-    findings = _scan_biff12(_biff12_frame(677, body), "xl/workbook.bin")
-    gates = [f.gate for f in findings]
-    assert gates == [GateType.PROTECT_WORKBOOK, GateType.SHARED_REVISIONS]
+    iso = (100000).to_bytes(4, "little") + (100000).to_bytes(4, "little") + flags.to_bytes(2, "little") + _ipd(sha512, salt, "SHA-512") + _ipd(sha1, salt, "SHA-1")
+    legacy = bytes(4) + flags.to_bytes(2, "little")
+    return _biff12_frame(677, iso) + _biff12_frame(534, legacy)
+
+
+def test_biff12_book_protection_iso_two_blocks() -> None:
+    # wFlags = fLockStructure | fLockWindow | fLockRevision: both halves are switched on.
+    findings = _scan_biff12(_book_protection_pair(0x0007), "xl/workbook.bin")
+    assert [f.gate for f in findings] == [GateType.PROTECT_WORKBOOK, GateType.SHARED_REVISIONS]
     assert findings[0].hash_line == _XLSB_25300
     assert findings[1].hash_line == _XLSB_GENERALIZED_SHA1
+
+
+def test_biff12_book_protection_revisions_hash_without_the_lock_flag() -> None:
+    # wFlags = fLockStructure | fLockWindow only: the revisions hash is stored but
+    # fLockRevision is clear, so the shared-revisions lock is not a gate.
+    result = ooxml._analyze_biff12(_book_protection_pair(0x0003), "xl/workbook.bin")
+    assert [f.gate for f in result.findings] == [GateType.PROTECT_WORKBOOK]
+    assert [f.gate for f in result.inactive] == [GateType.SHARED_REVISIONS]
 
 
 def test_biff12_range_protection_iso_prefix() -> None:

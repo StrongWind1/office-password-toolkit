@@ -1,14 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ISO write/sheet/workbook/document protection verifier hash ([MS-OFFCRYPTO] Section 2.4.2.4).
+"""Protection password verifiers of the OOXML family ([MS-OFFCRYPTO] Section 2.4.2.4 and 2.3.7).
 
-This module implements the single password *verifier* that gates document-level
+This module implements the password *verifiers* that gate document-level
 editing across the OOXML (``.docx``/``.xlsx``/``.pptx``) and binary (``.xlsb``)
-Office family: "read-only recommended" / "password to modify", Protect Sheet,
-Protect Workbook, Allow Edit Ranges, and Word Restrict Editing. It is a verifier
-only -- the package body is plaintext ZIP, so this hash confirms a password but
-decrypts nothing. The salt, spin count, algorithm name, and hash all sit in the
-clear inside XML attributes (``algorithmName``/``saltValue``/``hashValue``/
-``spinCount``) or a ``Brt*ProtectionIso`` binary record.
+Office family: "password to modify", Protect Sheet, Protect Workbook, Allow Edit
+Ranges, and Word Restrict Editing. They are verifiers only -- the package body
+is plaintext ZIP, so a hash confirms a password but decrypts nothing.
+
+Three constructions exist, and which one applies depends on the *element* that
+carries the hash, not only on how its attributes are spelled:
+
+* ``iso`` -- the salted, iterated hash of the password itself. Used by every
+  Excel carrier, by PowerPoint ``modifyVerifier`` and by Word ``writeProtection``.
+  The salt, spin count, algorithm and hash sit in the clear, spelled either
+  ``algorithmName``/``saltValue``/``hashValue``/``spinCount`` (or a
+  ``Brt*ProtectionIso`` binary record) or, in the older CryptoAPI spelling,
+  ``cryptAlgorithmSid`` plus ``salt``/``hash``/``cryptSpinCount`` (Word) or
+  ``saltData``/``hashData``/``spinCount`` (PowerPoint).
+* ``crypt`` -- the same salted, iterated hash, but fed the legacy 32-bit Word
+  key instead of the password. Used by Word ``documentProtection``, which keeps
+  only that 32-bit key so the protection survives a round trip through ``.doc``.
+* the legacy 16-bit verifier ([MS-OFFCRYPTO] Section 2.3.7.1) that Excel 2007 and
+  2010 store in ``password``/``workbookPassword``/``revisionsPassword``/
+  ``reservationPassword`` and the legacy ``.xlsb`` protection records. It has
+  only 2^15 distinct values, so a colliding password is constructed directly.
 
 Key design decision -- iterator placement. The ISO write-protection KDF
 *appends* the little-endian round counter to the previous digest
@@ -33,7 +48,7 @@ from base64 import b64decode, b64encode
 from typing import TYPE_CHECKING, Final
 
 from office_password_toolkit.crypto import hashes
-from office_password_toolkit.crypto.xor import password_verifier_method2
+from office_password_toolkit.crypto.xor import password_verifier_method1, password_verifier_method2, reduce_password_low_byte
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -84,35 +99,53 @@ _PROTECT_ALGO_PROFILES: Final[dict[str, tuple[int, int]]] = {
 _SPIN_COUNT_MAX: Final = 10_000_000
 _SALT_LEN_MAX: Final = 65_536
 
-# Legacy crypt* documentProtection/writeProtection line
-# (crypt-documentprotection.md Section 7). This is a DIFFERENT construction from
-# the ISO KDF above -- a legacy-derived, salt-appended, iterated hash whose exact
-# stage-1 math is UNCONFIRMED in the corpus (crypt-documentprotection.md Section
-# 6.1), so this module only FORMATS the extraction line and does not recompute it.
-#   $office-protect$*<hashfunc>*crypt*<spinCount>*<salt_hex>*<hash_hex>
-# The ``crypt`` KDF token selects the crypt* legacy-derived generation. The
-# cryptAlgorithmSid is a CryptoAPI ALG_SID whose digest width is fixed
-# (crypt-documentprotection.md Section 6, [MS-OE376] Section 2.1.410 note h).
-_CRYPT_SID_DIGESTS: Final[dict[int, int]] = {
-    1: 16,  # MD2
-    2: 16,  # MD4
-    3: 16,  # MD5
-    4: 20,  # SHA-1 (Word 2007 default)
-    12: 32,  # SHA-256
-    13: 48,  # SHA-384
-    14: 64,  # SHA-512
-}
+# The two KDF tokens of the generalized line. ``iso`` hashes the password itself;
+# ``crypt`` hashes the legacy 32-bit Word key (see :func:`crypt_protection_verify`).
+#   $office-protect$*<hashfunc>*<kdf>*<spinCount>*<salt_hex>*<hash_hex>
+KDF_ISO: Final = "iso"
+KDF_CRYPT: Final = "crypt"
+
+# The CryptoAPI spelling names the hash by ``cryptAlgorithmSid``, an ALG_SID
+# ([MS-OE376] Section 2.1.410 note h). PowerPoint and Word only ever write these
+# seven values ([MS-OI29500] Section 2.1.1104 note e).
 _CRYPT_SID_CANONICAL: Final[dict[int, str]] = {
     1: "MD2",
     2: "MD4",
     3: "MD5",
-    4: "SHA-1",
+    4: "SHA-1",  # Word and PowerPoint 2007 default
     12: "SHA-256",
     13: "SHA-384",
     14: "SHA-512",
 }
 # crypt* schema clamps the iteration count tighter than ISO ([MS-OE376] Section 2.1.410 note j).
 _CRYPT_SPIN_MAX: Final = 5_000_000
+
+# base64 encodes three bytes as four characters; "=" pads the last group.
+_BASE64_QUANTUM: Final = 4
+
+# Word keeps only the first 15 characters of a document-protection password.
+
+# --- Legacy 16-bit verifier ([MS-OFFCRYPTO] Section 2.3.7.1) ---
+
+# The verifier is a 15-bit rotate-and-XOR fold of the password bytes, XORed with
+# the password length and then with this constant. The constant's top bit is set
+# and nothing else can change it, so every verifier a password produces is >= 0x8000.
+_VERIFIER16_FINAL: Final = 0xCE4B
+_VERIFIER16_MAX: Final = 0xFFFF
+_FOLD_BITS: Final = 15
+_FOLD_MASK: Final = 0x7FFF
+# A colliding password is built from characters 0x40..0x5F ("@", "A".."Z", "[",
+# "\", "]", "^", "_"): their low five bits are free and their top two are fixed.
+# Character k of a password is rotated left k times before it is folded in, so
+# the free bits of characters 1, 6 and 11 land on fold bits 1..5, 6..10 and
+# 11..14 plus 0 -- each of the 15 bits exactly once. An 11-character password
+# with those three characters chosen and "A" everywhere else therefore reaches
+# every verifier value directly, with no search.
+_COLLISION_LENGTH: Final = 11
+_COLLISION_FREE_POSITIONS: Final = (1, 6, 11)
+_COLLISION_BASE_CHAR: Final = 0x40
+_COLLISION_FILL_CHAR: Final = 0x41
+_COLLISION_FREE_MASK: Final = 0x1F
 
 
 def _canonical_algorithm(algorithm_name: str) -> str:
@@ -201,6 +234,39 @@ def verify(password: str, salt: bytes, spin_count: int, algorithm_name: str, exp
     return result
 
 
+def decode_base64(value: str) -> bytes:
+    """Decode a base64 attribute value, tolerating whitespace and omitted ``=`` padding.
+
+    PowerPoint 2007 writes ``saltData`` and ``hashData`` without the trailing
+    padding characters (``saltData="711Ne1/Jbp/QW8SkdJDhWw"``), which a strict
+    decoder rejects. Raises ``ValueError`` (``binascii.Error``) for anything that
+    is not base64 at all.
+    """
+    compact = "".join(value.split())
+    return b64decode(compact + "=" * (-len(compact) % _BASE64_QUANTUM), validate=True)
+
+
+def sid_algorithm(crypt_algorithm_sid: int) -> str | None:
+    """Return the canonical hash name for a CryptoAPI ``cryptAlgorithmSid``, or ``None`` if it is not one Office writes."""
+    return _CRYPT_SID_CANONICAL.get(crypt_algorithm_sid)
+
+
+def sheet_protection_line(algorithm_name: str, spin_count: int, salt: bytes, digest: bytes) -> str | None:
+    """Return the hashcat 25300 line for an ``iso`` verifier of exactly the shape that mode accepts, else ``None``.
+
+    hashcat 25300 (module_25300.c) hard-pins SHA-512, spinCount 100000, a 16-byte
+    salt and a 64-byte digest. Any carrier whose hash is the plain ISO KDF over the
+    password qualifies when it has that shape, whichever element or attribute
+    spelling stored it. A verifier computed with the ``crypt`` KDF must never be
+    passed here: the line would load and could not be cracked.
+    """
+    if _canonical_algorithm(algorithm_name) != "SHA-512" or spin_count != _MODE_25300_SPIN_COUNT:
+        return None
+    if len(salt) != _MODE_25300_SALT_LEN or len(digest) != _MODE_25300_DIGEST_LEN:
+        return None
+    return f"{_MODE_25300_SIGNATURE}${spin_count}${b64encode(salt).decode('ascii')}${b64encode(digest).decode('ascii')}"
+
+
 def hash_line_25300(salt_b64: str, hash_b64: str, spin_count: int = _MODE_25300_SPIN_COUNT) -> str:
     """Format a hashcat mode 25300 line, valid ONLY for the SHA-512 sheet-protection shape.
 
@@ -222,12 +288,12 @@ def hash_line_25300(salt_b64: str, hash_b64: str, spin_count: int = _MODE_25300_
         msg = f"hashcat 25300 requires spinCount == {_MODE_25300_SPIN_COUNT}, got {spin_count}"
         raise ValueError(msg)
     # Salt must decode to exactly 16 bytes (module_25300.c:181).
-    salt = b64decode(salt_b64)
+    salt = decode_base64(salt_b64)
     if len(salt) != _MODE_25300_SALT_LEN:
         msg = f"hashcat 25300 requires a {_MODE_25300_SALT_LEN}-byte salt, saltValue decodes to {len(salt)} bytes"
         raise ValueError(msg)
     # Hash must decode to exactly 64 bytes, which hard-wires SHA-512 (module_25300.c:199).
-    digest = b64decode(hash_b64)
+    digest = decode_base64(hash_b64)
     if len(digest) != _MODE_25300_DIGEST_LEN:
         msg = f"hashcat 25300 requires a {_MODE_25300_DIGEST_LEN}-byte SHA-512 hash, hashValue decodes to {len(digest)} bytes"
         raise ValueError(msg)
@@ -235,72 +301,120 @@ def hash_line_25300(salt_b64: str, hash_b64: str, spin_count: int = _MODE_25300_
     return f"{_MODE_25300_SIGNATURE}${spin_count}${b64encode(salt).decode('ascii')}${b64encode(digest).decode('ascii')}"
 
 
-def crypt_protection_verify(password: str, crypt_algorithm_sid: int, spin_count: int, salt_b64: str, hash_b64: str) -> bool:
-    """Verify a password against a legacy ``crypt*`` protection hash.
+# --- Word documentProtection: the ``crypt`` KDF ---
 
-    The ``crypt*`` dialect (``cryptAlgorithmSid`` / ``cryptSpinCount`` /
-    ``w:salt`` / ``w:hash`` on ``<w:documentProtection>`` or
-    ``<w:writeProtection>``) uses a KDF whose exact iteration math has NOT been
-    confirmed against any public spec or reference implementation. The ISO KDF
-    (counter APPENDED), the agile document-open KDF (counter PREPENDED), and
-    several other standard variants have all been tested against corpus files
-    and none reproduce the stored hash.
 
-    The KDF for ``<w:documentProtection>`` has a legacy pre-stage: the password is
-    first reduced through ``CreatePasswordVerifier_Method2`` (a 32-bit legacy hash),
-    then rendered as uppercase hex LE-bytes, UTF-16LE-encoded, and hashed with the
-    salt PREPENDED and the counter appended per round. Confirmed against 4 corpus
-    vectors from Office 2007 and 2013. Note: the analysis doc (crypt-documentprotection.md
-    §4) says salt is appended per [MS-OE376] §2.1.410 note f, but empirical testing
-    shows salt is prepended — `H(salt || X)`, not `H(X || salt)`.
+def word_legacy_key(password: str) -> int:
+    """Return the 32-bit legacy key Word derives from a document-protection password.
 
-    ``<w:writeProtection>`` with ``crypt*`` attributes uses the standard ISO KDF
-    instead — raw UTF-16LE password, salt prepended, counter appended — the same
-    construction as ``iso_protection_hash`` (confirmed against corpus vectors).
+    Word reduces the password before any strong hashing ([ECMA-376] Part 4,
+    documentProtection ``hash`` attribute): it keeps the first 15 characters, maps
+    each UTF-16 code unit to one byte (the low byte, or the high byte when the low
+    byte is zero), and runs the result through ``CreatePasswordVerifier_Method2``
+    ([MS-OFFCRYPTO] Section 2.3.7.4) -- the same 32-bit value a ``.doc`` stores in
+    ``lKeyProtDoc``. An empty password gives key 0.
     """
-    digest_len = _CRYPT_SID_DIGESTS.get(crypt_algorithm_sid)
-    if digest_len is None:
+    reduced = reduce_password_low_byte(password)
+    if not reduced:
+        return 0
+    return password_verifier_method2(reduced)
+
+
+def crypt_protection_hash(password: str, salt: bytes, spin_count: int, algorithm_name: str) -> bytes:
+    """Compute the Word ``documentProtection`` verifier digest (the ``crypt`` KDF).
+
+    The legacy 32-bit key (:func:`word_legacy_key`) is written as four bytes in
+    little-endian order, rendered as eight upper-case hex digits, encoded UTF-16LE
+    and then hashed exactly like an ISO verifier: the salt is prepended for the
+    initial hash and the round counter is appended in every spin round.
+    """
+    hash_ctor = _resolve_hash(algorithm_name)
+    key_text = word_legacy_key(password).to_bytes(_COUNTER_WIDTH, "little").hex().upper()
+    digest = hash_ctor(salt + key_text.encode("utf-16-le")).digest()
+    for i in range(spin_count):
+        digest = hash_ctor(digest + i.to_bytes(_COUNTER_WIDTH, _COUNTER_ORDER)).digest()
+    return digest
+
+
+def crypt_protection_verify(password: str, crypt_algorithm_sid: int, spin_count: int, salt_b64: str, hash_b64: str) -> bool:
+    """Verify a password against a Word ``<w:documentProtection>`` hash in the CryptoAPI spelling.
+
+    ``cryptAlgorithmSid`` names the hash, ``w:salt`` / ``w:hash`` carry the base64
+    salt and digest, and ``cryptSpinCount`` the rounds; the digest is the ``crypt``
+    KDF of :func:`crypt_protection_hash`.
+
+    This is the construction of ``documentProtection`` only. ``<w:writeProtection>``
+    and PowerPoint ``<p:modifyVerifier>`` use the same attribute spelling but hash
+    the password itself: verify those with :func:`verify` and the algorithm from
+    :func:`sid_algorithm`.
+    """
+    canonical = sid_algorithm(crypt_algorithm_sid)
+    if canonical is None:
         msg = f"cryptAlgorithmSid {crypt_algorithm_sid} is not a Word-supported primitive"
         raise ValueError(msg)
-    canonical = _CRYPT_SID_CANONICAL[crypt_algorithm_sid]
-    hash_ctor = _resolve_hash(canonical)
-    salt = b64decode(salt_b64)
-    expected = b64decode(hash_b64)
-    legacy_hash = password_verifier_method2(password)
-    le_hex = legacy_hash.to_bytes(4, "little").hex().upper()
-    pre_stage = le_hex.encode("utf-16-le")
-    h = hash_ctor(salt + pre_stage).digest()
-    for i in range(spin_count):
-        h = hash_ctor(h + i.to_bytes(_COUNTER_WIDTH, _COUNTER_ORDER)).digest()
-    return hashes.compare_digest(h, expected)
+    got = crypt_protection_hash(password, decode_base64(salt_b64), spin_count, canonical)
+    return hashes.compare_digest(got, decode_base64(hash_b64))
 
 
 # --- Unified $office-protect$ line (docs/reference/hash-formats.md) ---
 
 
-_SID_TO_HASH: Final[dict[int, str]] = {1: "md2", 2: "md4", 3: "md5", 4: "sha1", 12: "sha256", 13: "sha384", 14: "sha512"}
-
-
-def unified_protect_line(algorithm_name: str, kdf: str, spin_count: int, salt_b64: str, hash_b64: str) -> str:
-    """Emit the self-describing ``$office-protect$*...`` line for any ISO or Word 2007 protection verifier.
+def protect_line(algorithm_name: str, kdf: str, spin_count: int, salt: bytes, digest: bytes) -> str:
+    """Emit the self-describing ``$office-protect$*...`` line for a salted, iterated protection verifier.
 
     Grammar (docs/reference/hash-formats.md):
     ``$office-protect$*<hashfunc>*<kdf>*<iters>*<salt_hex>*<hash_hex>``
 
-    ``kdf`` is ``iso`` for the standard ISO write-protection KDF ([MS-OFFCRYPTO] Section 2.4.2.4:
-    salt prepended, counter appended, no block key) or ``crypt`` for the legacy three-stage
-    ``crypt*`` KDF ([MS-OE376] Section 2.1.410). Salt and hash are base64-decoded to lowercase
-    hex for uniform byte representation across all formats.
+    ``kdf`` is :data:`KDF_ISO` when the stored digest is the ISO KDF of the password
+    ([MS-OFFCRYPTO] Section 2.4.2.4: salt prepended, counter appended, no block key)
+    and :data:`KDF_CRYPT` when it is the same KDF over the legacy 32-bit Word key
+    (:func:`crypt_protection_hash`). The token records how the digest was computed,
+    not which attribute spelling stored it.
     """
     hash_token = _canonical_algorithm(algorithm_name).lower().replace("-", "")
-    salt_hex = b64decode(salt_b64).hex()
-    hash_hex = b64decode(hash_b64).hex()
-    return f"$office-protect$*{hash_token}*{kdf}*{spin_count}*{salt_hex}*{hash_hex}"
+    return f"$office-protect$*{hash_token}*{kdf}*{spin_count}*{salt.hex()}*{digest.hex()}"
 
 
-def unified_protect_line_from_sid(crypt_algorithm_sid: int, spin_count: int, salt_b64: str, hash_b64: str) -> str:
-    """Emit the ``$office-protect$*...`` line from a Word 2007 ``cryptAlgorithmSid``."""
-    hash_token = _SID_TO_HASH.get(crypt_algorithm_sid, f"sid{crypt_algorithm_sid}")
-    salt_hex = b64decode(salt_b64).hex()
-    hash_hex = b64decode(hash_b64).hex()
-    return f"$office-protect$*{hash_token}*crypt*{spin_count}*{salt_hex}*{hash_hex}"
+def unified_protect_line(algorithm_name: str, kdf: str, spin_count: int, salt_b64: str, hash_b64: str) -> str:
+    """Emit the ``$office-protect$*...`` line from base64 attribute values (see :func:`protect_line`)."""
+    return protect_line(algorithm_name, kdf, spin_count, decode_base64(salt_b64), decode_base64(hash_b64))
+
+
+# --- Legacy 16-bit verifier ([MS-OFFCRYPTO] Section 2.3.7.1) ---
+
+
+def legacy_verifier_matches(password: str, verifier: int) -> bool:
+    """Return whether ``password`` produces the 16-bit legacy ``verifier`` Excel stores."""
+    return password_verifier_method1(password) == verifier
+
+
+def _rotate_fold(value: int, count: int) -> int:
+    """Rotate a value left ``count`` times inside the verifier's 15-bit register."""
+    shift = count % _FOLD_BITS
+    return ((value << shift) | (value >> (_FOLD_BITS - shift))) & _FOLD_MASK
+
+
+def legacy_verifier_collision(verifier: int) -> str | None:
+    """Return a printable password whose 16-bit legacy verifier equals ``verifier``.
+
+    The verifier keeps 15 bits of state, so about 32768 values exist and every
+    one of them is reached by many passwords. Rather than search, this solves for
+    one directly: in an 11-character password the free bits of characters 1, 6
+    and 11 map one-to-one onto the 15 state bits (see ``_COLLISION_FREE_POSITIONS``).
+
+    The result is not the original password, only one Excel accepts in its place.
+    Returns ``None`` for a value no password can produce: 0 means "no password",
+    and the top bit of a real verifier is always set.
+    """
+    if not 0 < verifier <= _VERIFIER16_MAX or (verifier ^ _VERIFIER16_FINAL) > _FOLD_MASK:
+        return None
+    chars = [_COLLISION_BASE_CHAR if position in _COLLISION_FREE_POSITIONS else _COLLISION_FILL_CHAR for position in range(1, _COLLISION_LENGTH + 1)]
+    folded = _COLLISION_LENGTH
+    for position, char in enumerate(chars, start=1):
+        folded ^= _rotate_fold(char, position)
+    # The bits still wrong after the fixed part are exactly the bits the free characters must supply.
+    need = folded ^ verifier ^ _VERIFIER16_FINAL
+    for position in _COLLISION_FREE_POSITIONS:
+        chars[position - 1] |= _rotate_fold(need, _FOLD_BITS - position) & _COLLISION_FREE_MASK
+    password = bytes(chars).decode("ascii")
+    return password if legacy_verifier_matches(password, verifier) else None

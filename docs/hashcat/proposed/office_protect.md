@@ -13,7 +13,7 @@ $protect$*<hashfunc>*<kdf>*<iters>*<salt>*<hash>
 | # | Field | Type | Values | Source |
 |---|---|---|---|---|
 | 1 | `hashfunc` | string | `md5` `sha1` `sha256` `sha384` `sha512` `ripemd128` `ripemd160` `whirlpool` | `algorithmName` or `cryptAlgorithmSid` |
-| 2 | `kdf` | string | `iso` or `crypt` | Determined by which attribute set is present |
+| 2 | `kdf` | string | `iso` or `crypt` | Determined by the carrier element, not by the attribute spelling: `crypt` for Word `documentProtection`, `iso` for every other carrier |
 | 3 | `iters` | decimal | `0`–`10000000` (iso) / `0`–`5000000` (crypt) | `spinCount` / `cryptSpinCount` |
 | 4 | `salt` | hex | 1–65536 B (typically 16) | `saltValue` / `salt` (base64 decoded) |
 | 5 | `hash` | hex | digest width per hashfunc (16–64 B) | `hashValue` / `hash` (base64 decoded) |
@@ -54,12 +54,12 @@ Hn = H(Hn-1 || LE32(n))    for n = 0..spinCount-1
 verify: Hfinal == stored hash
 ```
 
-### `crypt` — three-stage legacy, salt APPENDED
+### `crypt` — legacy 32-bit Word key, then the same salted loop
 
 ```
 L  = CreatePasswordVerifier_Method2(ASCII(password))   // 32-bit DWORD
 X  = UTF16LE(uppercase_hex(reverse_bytes(L)))           // 16 bytes
-H0 = H(X || salt)                                       // salt APPENDED
+H0 = H(salt || X)                                       // salt prepended, as in iso
 Hn = H(Hn-1 || LE32(n))
 verify: Hfinal == stored hash
 ```
@@ -79,11 +79,11 @@ All 17 carrier elements that produce a GPU-crackable `$protect$` hash line. The 
 | 5 | `<fileSharing>` | `xl/workbook.xml` | Excel | `iso` |
 | 6 | `<protectedRange>` | `xl/worksheets/sheetN.xml` | Excel | `iso` |
 | 7 | `<w:writeProtection>` (ISO dialect) | `word/settings.xml` | Word | `iso` |
-| 8 | `<w:writeProtection>` (legacy dialect) | `word/settings.xml` | Word | `crypt` |
-| 9 | `<w:documentProtection>` (ISO dialect) | `word/settings.xml` | Word | `iso` |
+| 8 | `<w:writeProtection>` (legacy dialect) | `word/settings.xml` | Word | `iso` |
+| 9 | `<w:documentProtection>` (ISO dialect) | `word/settings.xml` | Word | `crypt` (per [MS-OI29500] 2.1.402; no real sample) |
 | 10 | `<w:documentProtection>` (legacy dialect) | `word/settings.xml` | Word | `crypt` |
 | 11 | `<p:modifyVerifier>` (ISO dialect) | `ppt/presentation.xml` | PowerPoint | `iso` |
-| 12 | `<p:modifyVerifier>` (legacy dialect) | `ppt/presentation.xml` | PowerPoint | `crypt` |
+| 12 | `<p:modifyVerifier>` (legacy dialect) | `ppt/presentation.xml` | PowerPoint | `iso` |
 | 13 | `BrtSheetProtectionIso` | `.xlsb` binary record | Excel | `iso` |
 | 14 | `BrtBookProtectionIso` | `.xlsb` binary record | Excel | `iso` |
 | 15 | `BrtCsProtectionIso` | `.xlsb` binary record | Excel | `iso` |
@@ -98,6 +98,8 @@ All 17 carrier elements that produce a GPU-crackable `$protect$` hash line. The 
 | `.xls` FileSharing 0x005B wResPass | 16-bit verifier | Instant collide or strip |
 | `.xls` Prot4RevPass 0x01BC | 16-bit verifier | Instant collide or strip |
 | `.xls` FeatProtection wPassword | 16-bit (zero-extended to 32) | Instant collide or strip |
+| `.xlsx` `password` / `workbookPassword` / `revisionsPassword` / `reservationPassword` attributes (Excel 2007/2010 default) | 16-bit verifier, no salt, no iteration | Instant collide or strip |
+| `.xlsb` `BrtSheetProtection` / `BrtBookProtection` / `BrtRangeProtection` / `BrtFileSharing` / `BrtCsProtection` verifier fields | 16-bit verifier | Instant collide or strip |
 | `.doc` DopBase.lKeyProtDoc | 32-bit verifier (Method 2) | Instant collide or strip |
 | ODF `table:protection-key` (.ods) | OASIS-defined digest, content is plaintext | Strip (always faster than cracking) |
 | ODF `text:protection-key` (.odt) | OASIS-defined digest, content is plaintext | Strip |
