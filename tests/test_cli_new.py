@@ -198,10 +198,8 @@ def test_status_scheme_encrypted():
     assert "(encrypted)" in result.stderr
 
 
-def test_status_scheme_open(tmp_path: Path):
+def test_status_scheme_open():
     """Unprotected file shows 'No protection.' in stderr detail."""
-    f = tmp_path / "bare.doc"
-    f.write_bytes(MAGIC_OLE_CFB + b"\x00" * 32)
-    result = runner.invoke(app, ["info", "--no-hash", str(f)])
+    result = runner.invoke(app, ["info", "--no-hash", "tests/corpus/lab/o2003__clean_seed.doc"])
     assert result.exit_code == 0
     assert "No protection." in result.stderr

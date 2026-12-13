@@ -23,7 +23,7 @@ import pytest
 
 from office_password_toolkit.crypto import rc4legacy, xor
 from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
-from office_password_toolkit.formats import compound_file
+from office_password_toolkit.formats import cfb
 from office_password_toolkit.formats import ole as O
 from office_password_toolkit.formats.ole import OleHandler
 from office_password_toolkit.models import GateType, RecoveryClass
@@ -619,12 +619,12 @@ def test_pivot_cache_streams_are_decrypted(tmp_path: Path) -> None:
     cache = struct.pack("<HH", 0x00C6, len(sxdb)) + sxdb + struct.pack("<HH", 0x0122, len(sxdbex)) + sxdbex + struct.pack("<HH", _RT_EOF, 0)
     encrypted = _encrypt_biff_stream(cache, lambda block: _md5_key(password, info.salt, block))
     assert encrypted != cache
-    root = compound_file.read_tree(path)
-    storage = compound_file.CompoundNode(name="_SX_DB_CUR")
-    storage.put_stream("0001", encrypted)
+    root = cfb.load(path)
+    storage = cfb.CfbNode(name="_SX_DB_CUR", is_storage=True)
+    storage.put_stream(["0001"], encrypted)
     root.children.append(storage)
     with_cache = tmp_path / "with-cache.xls"
-    compound_file.write_tree(root, with_cache)
+    with_cache.write_bytes(cfb.serialize(root))
     out = tmp_path / "plain.xls"
     HANDLER.decrypt(with_cache, out, password)
     assert _stream(out, ["_SX_DB_CUR", "0001"]) == cache
@@ -646,10 +646,10 @@ def test_revision_log_of_an_xor_workbook_is_decoded(tmp_path: Path) -> None:
         if rt not in (0x0196, 0x0195, 0x0194, 0x0138):
             obfuscated[offset : offset + size] = xor.xor_encode_method1(log[offset : offset + size], array, offset + size)
     assert bytes(obfuscated) != log
-    root = compound_file.read_tree(_corpus(rel))
-    root.put_stream("Revision Log", bytes(obfuscated))
+    root = cfb.load(_corpus(rel))
+    root.put_stream(["Revision Log"], bytes(obfuscated))
     with_log = tmp_path / "with-log.xls"
-    compound_file.write_tree(root, with_log)
+    with_log.write_bytes(cfb.serialize(root))
     for password, name in ((PASSWORDS[rel], "keyed.xls"), ("", "keyless.xls")):
         out = tmp_path / name
         HANDLER.decrypt(with_log, out, password)
@@ -690,10 +690,10 @@ def test_storage_inside_the_encrypted_summary_is_restored(tmp_path: Path) -> Non
     dsi_offset, dsi_size, dsi_block = struct.unpack_from("<IIH", array, second)
     doc_summary = keyed(dsi_block, blob[dsi_offset : dsi_offset + dsi_size])
 
-    embedding = compound_file.CompoundNode(name="Root Entry", clsid=bytes(range(16)))
-    embedding.put_stream("\x01Ole", b"embedded object header")
-    embedding.put_stream("Workbook", b"\x09\x08" + bytes(5000))
-    parts = [("MBD00012345", False, compound_file.build_compound_file(embedding)), ("\x05SummaryInformation", True, summary), ("\x05DocumentSummaryInformation", True, doc_summary)]
+    embedding = cfb.CfbNode(name="Root Entry", is_storage=True, clsid=bytes(range(16)))
+    embedding.put_stream(["\x01Ole"], b"embedded object header")
+    embedding.put_stream(["Workbook"], b"\x09\x08" + bytes(5000))
+    parts = [("MBD00012345", False, cfb.serialize(embedding)), ("\x05SummaryInformation", True, summary), ("\x05DocumentSummaryInformation", True, doc_summary)]
     body = bytearray()
     descriptors = struct.pack("<I", len(parts))
     for block, (name, is_stream, data) in enumerate(parts):
@@ -701,10 +701,10 @@ def test_storage_inside_the_encrypted_summary_is_restored(tmp_path: Path) -> Non
         body += keyed(block, data)
     packed = keyed(0, struct.pack("<II", 8 + len(body), len(descriptors))) + bytes(body) + keyed(0, descriptors)
 
-    root = compound_file.read_tree(path)
-    root.put_stream("encryption", packed)
+    root = cfb.load(path)
+    root.put_stream(["encryption"], packed)
     source = tmp_path / "with-embedding.xls"
-    compound_file.write_tree(root, source)
+    source.write_bytes(cfb.serialize(root))
     out = tmp_path / "plain.xls"
     HANDLER.decrypt(source, out, password)
     names = _stream_names(out)
@@ -902,10 +902,10 @@ def _excel95_obfuscated(tmp_path: Path, password: str) -> Path:
             struct.pack_into("<I", grown, offset, struct.unpack_from("<I", grown, offset)[0] + len(filepass))
             clear = 4
         grown[offset + clear : offset + size] = xor.xor_encode_method1(bytes(grown[offset + clear : offset + size]), array, offset + size + clear)
-    root = compound_file.read_tree(source)
-    root.put_stream("Book", bytes(grown))
+    root = cfb.load(source)
+    root.put_stream(["Book"], bytes(grown))
     out = tmp_path / "excel95-xor.xls"
-    compound_file.write_tree(root, out)
+    out.write_bytes(cfb.serialize(root))
     return out
 
 
@@ -1108,10 +1108,10 @@ def test_excel_read_only_recommended_alone_is_not_a_modify_gate() -> None:
 
 
 def _with_stream(tmp_path: Path, rel: str, name: str, data: bytes) -> Path:
-    root = compound_file.read_tree(_corpus(rel))
-    root.put_stream(name, data)
+    root = cfb.load(_corpus(rel))
+    root.put_stream([name], data)
     out = tmp_path / ("damaged" + Path(rel).suffix)
-    compound_file.write_tree(root, out)
+    out.write_bytes(cfb.serialize(root))
     return out
 
 
@@ -1226,7 +1226,7 @@ def test_xor_workbook_decodes_without_a_password(tmp_path: Path) -> None:
 def test_rebuilt_compound_file_reads_back_identically(tmp_path: Path, rel: str) -> None:
     source = _corpus(rel)
     rebuilt = tmp_path / "rebuilt.bin"
-    compound_file.write_tree(compound_file.read_tree(source), rebuilt)
+    rebuilt.write_bytes(cfb.serialize(cfb.load(source)))
     with olefile.OleFileIO(str(source)) as old, olefile.OleFileIO(str(rebuilt)) as new:
         assert sorted(new.listdir(storages=True)) == sorted(old.listdir(storages=True))
         for entry in old.listdir():
@@ -1238,18 +1238,18 @@ def test_rebuilt_compound_file_reads_back_identically(tmp_path: Path, rel: str) 
 
 def test_compound_file_writer_handles_large_and_nested_content() -> None:
     # More than 109 FAT sectors (about 7 MB) forces a DIFAT chain; small streams go to the mini stream.
-    root = compound_file.CompoundNode(name="Root Entry")
+    root = cfb.CfbNode(name="Root Entry", is_storage=True)
     big = bytes(range(256)) * 32_000  # 8 MB
-    root.put_stream("Big", big)
-    root.put_stream("Empty", b"")
-    inner = compound_file.CompoundNode(name="Inner")
+    root.put_stream(["Big"], big)
+    root.put_stream(["Empty"], b"")
+    inner = cfb.CfbNode(name="Inner", is_storage=True)
     for index in range(40):
-        inner.put_stream(f"s{index:02d}", bytes([index]) * (index * 211))
-    deep = compound_file.CompoundNode(name="Deep")
-    deep.put_stream("\x05Named", b"x" * 4096)
+        inner.put_stream([f"s{index:02d}"], bytes([index]) * (index * 211))
+    deep = cfb.CfbNode(name="Deep", is_storage=True)
+    deep.put_stream(["\x05Named"], b"x" * 4096)
     inner.children.append(deep)
     root.children.append(inner)
-    blob = compound_file.build_compound_file(root)
+    blob = cfb.serialize(root)
     with olefile.OleFileIO(blob) as ole:
         assert ole.num_difat_sectors >= 1
         assert ole.openstream("Big").read() == big
@@ -1258,14 +1258,14 @@ def test_compound_file_writer_handles_large_and_nested_content() -> None:
             assert ole.openstream(["Inner", f"s{index:02d}"]).read() == bytes([index]) * (index * 211)
         assert ole.openstream(["Inner", "Deep", "\x05Named"]).read() == b"x" * 4096
     # A tree read back from the file serialises to a file with the same content.
-    with olefile.OleFileIO(compound_file.build_compound_file(compound_file.read_tree(blob))) as ole:
+    with olefile.OleFileIO(cfb.serialize(cfb.load(blob))) as ole:
         assert ole.openstream("Big").read() == big
         assert ole.openstream(["Inner", "Deep", "\x05Named"]).read() == b"x" * 4096
         assert len(ole.listdir()) == 43
 
 
 def test_compound_file_writer_rejects_an_overlong_name() -> None:
-    root = compound_file.CompoundNode(name="Root Entry")
-    root.put_stream("n" * 32, b"data")
-    with pytest.raises(ValueError, match="31 UTF-16 code units"):
-        compound_file.build_compound_file(root)
+    root = cfb.CfbNode(name="Root Entry", is_storage=True)
+    root.put_stream(["n" * 32], b"data")
+    with pytest.raises(ValueError, match="invalid compound-file entry name"):
+        cfb.serialize(root)

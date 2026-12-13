@@ -54,7 +54,6 @@ from office_password_toolkit.crypto.rc4legacy import Rc4Scheme, Rc4StreamParams
 from office_password_toolkit.errors import UnreadableFileError, WrongPasswordError
 from office_password_toolkit.formats import cfb
 from office_password_toolkit.formats.base import FormatHandler, HandlerNotImplementedError
-from office_password_toolkit.formats.compound_file import CompoundNode, read_tree, write_tree
 from office_password_toolkit.models import (
     ContainerKind,
     ExtractedHash,
@@ -2083,7 +2082,7 @@ def _transform_id(blob: bytes) -> str:
     return _read_unicode_lp_p4(blob, 8)[0]
 
 
-def _require_stream(ole: olefile.OleFileIO, parts: list[str]) -> bytes:
+def _require_data_space_stream(ole: olefile.OleFileIO, parts: list[str]) -> bytes:
     """Read a stream the data-space structures say must exist."""
     data = _read_stream(ole, parts)
     if data is None:
@@ -2106,10 +2105,10 @@ def _irm_components(ole: olefile.OleFileIO) -> list[str]:
     storage alone decides nothing.
     """
     protected: list[str] = []
-    for components, space in _data_space_map(_require_stream(ole, [_DATA_SPACES, _DATA_SPACE_MAP])):
-        definition = _require_stream(ole, [_DATA_SPACES, _DATA_SPACE_INFO, space])
+    for components, space in _data_space_map(_require_data_space_stream(ole, [_DATA_SPACES, _DATA_SPACE_MAP])):
+        definition = _require_data_space_stream(ole, [_DATA_SPACES, _DATA_SPACE_INFO, space])
         for transform in _data_space_transforms(definition):
-            primary = _require_stream(ole, [_DATA_SPACES, _TRANSFORM_INFO, transform, _TRANSFORM_PRIMARY])
+            primary = _require_data_space_stream(ole, [_DATA_SPACES, _TRANSFORM_INFO, transform, _TRANSFORM_PRIMARY])
             if _transform_id(primary).upper() == _IRM_TRANSFORM_ID:
                 protected.append("/".join(components))
     return protected
@@ -2247,11 +2246,11 @@ def _decrypt_summary_stream(ole: olefile.OleFileIO, password: str, open_info: _R
     return {"/".join(actual): plain}
 
 
-def _summary_node(entry: rc4legacy.EncryptedSummaryEntry) -> CompoundNode:
+def _summary_node(entry: rc4legacy.EncryptedSummaryEntry) -> cfb.CfbNode:
     """Turn one unpacked summary entry into the stream or storage it restores."""
     if entry.is_stream:
-        return CompoundNode(name=entry.name, data=entry.data)
-    storage = read_tree(entry.data)  # a storage travels as a whole compound file
+        return cfb.CfbNode(name=entry.name, data=entry.data)
+    storage = cfb.load(entry.data)  # a storage travels as a whole compound file
     storage.name = entry.name
     return storage
 
@@ -2279,13 +2278,13 @@ def _restore_encrypted_summary(out: Path, edits: dict[str, bytes]) -> None:
     except _PARSE_ERRORS as exc:
         msg = f"the decrypted {name!r} stream does not hold a readable directory of streams: {exc}"
         raise UnreadableFileError(msg) from exc
-    root = read_tree(out)
-    root.remove(name)
+    root = cfb.load(out)
+    root.remove([name])
     for node in nodes:
-        root.remove(node.name)
+        root.remove([node.name])
         root.children.append(node)
     logger.debug("decrypt legacy: rebuilding the container to restore %d stream(s) from %r", len(nodes), name)
-    write_tree(root, out)
+    out.write_bytes(cfb.serialize(root))
 
 
 def _decrypt_doc_streams(ole: olefile.OleFileIO, password: str, open_info: _Rc4Open) -> dict[str, bytes]:
@@ -2730,6 +2729,17 @@ def _mpp_gate(gate_type: GateType, state: mpp_crypto.PasswordState, label: str) 
 # --- Container output ----------------------------------------------------------
 
 
+@contextlib.contextmanager
+def _open_container(path: Path) -> Generator[olefile.OleFileIO, None, None]:
+    """Open a compound file; one that cannot be opened is unreadable, not unprotected."""
+    try:
+        ole = olefile.OleFileIO(str(path))
+    except _PARSE_ERRORS as exc:
+        raise UnreadableFileError(_unreadable(exc)) from exc
+    with ole:
+        yield ole
+
+
 def _unreadable(exc: BaseException) -> str:
     """Word a container parse failure for :class:`UnreadableFileError`."""
     return f"compound file cannot be read: {exc}"
@@ -2792,8 +2802,8 @@ class OleHandler(FormatHandler):
                 result = self._legacy_needs_key(ole, names)
                 logger.debug("is_encrypted: legacy_needs_key=%s", result)
                 return result
-        except _PARSE_ERRORS:
-            return False
+        except _PARSE_ERRORS as exc:
+            raise UnreadableFileError(_unreadable(exc)) from exc
 
     @override
     def gates(self, path: Path) -> list[Gate]:
@@ -2810,8 +2820,8 @@ class OleHandler(FormatHandler):
                 gates = self._legacy_gates(ole, names)
                 logger.debug("gates: %d gates enumerated", len(gates))
                 return gates
-        except _PARSE_ERRORS:
-            return []
+        except _PARSE_ERRORS as exc:
+            raise UnreadableFileError(_unreadable(exc)) from exc
 
     @override
     def extract(self, path: Path) -> list[ExtractedHash]:
@@ -2827,8 +2837,8 @@ class OleHandler(FormatHandler):
                     hashes = self._legacy_hashes(ole, names)
                 logger.debug("extract: %d hashes", len(hashes))
                 return hashes
-        except _PARSE_ERRORS:
-            return []
+        except _PARSE_ERRORS as exc:
+            raise UnreadableFileError(_unreadable(exc)) from exc
 
     @override
     def bypass(self, path: Path, out: Path, *, remove_signatures: bool = False) -> int:
@@ -2850,9 +2860,9 @@ class OleHandler(FormatHandler):
             with olefile.OleFileIO(str(path)) as ole:
                 names = _stream_names(ole)
                 app = _classify_legacy(names)
-        except _PARSE_ERRORS:
-            shutil.copyfile(str(path), str(out))
-            return 0  # unreadable container -- a faithful copy is the best we can do
+        except _PARSE_ERRORS as exc:
+            # A copy of a file that could not be read is not a bypass of anything.
+            raise UnreadableFileError(_unreadable(exc)) from exc
         edits = self._bypass_edits(path, app, remove_signatures=remove_signatures)  # may raise ValueError on an honest failure
         logger.debug("bypass: app=%s edits=%d", app or "unknown", len(edits))
         shutil.copyfile(str(path), str(out))
@@ -2863,8 +2873,8 @@ class OleHandler(FormatHandler):
 
     @override
     def decrypt(self, path: Path, out: Path, password: str) -> None:
-        """Decrypt the document-open gate to ``out`` (raises ``ValueError`` if wrong)."""
-        with olefile.OleFileIO(str(path)) as ole:
+        """Decrypt the document-open gate to ``out`` (raises ``WrongPasswordError`` if the password is wrong)."""
+        with _open_container(path) as ole:
             names = _stream_names(ole)
             if _has_stream(names, _ENCRYPTION_INFO):
                 logger.debug("decrypt: routing=modern")
