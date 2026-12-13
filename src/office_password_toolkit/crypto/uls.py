@@ -23,10 +23,17 @@ confirmed against thewd-hub/source ``aspwsupport.cpp`` (v1.01, (C)thewd).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from office_password_toolkit.crypto.ciphers import rc4 as _rc4
 from office_password_toolkit.crypto.ciphers import tripledes_ecb_decrypt, tripledes_ecb_encrypt
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+logger = logging.getLogger(__name__)
 
 # --- 3DES keys ---------------------------------------------------------------
 
@@ -53,23 +60,26 @@ _MDW_RC4_REGION_START: int = 0x18
 _MDW_RC4_REGION_LEN: int = 90
 _MDW_ENCODING_KEY_OFFSET: int = 0x3E
 _MDW_ENCODING_KEY_SIZE: int = 4
-_JET4_ACCOUNT_SECTION_OFFSET: int = 0x15000
-_JET3_ACCOUNT_SECTION_OFFSET: int = 0xE000
-_ACCOUNT_SECTION_SIZE: int = 0x1500
-_RC4_STATE_SIZE: int = 256
-_CRC_CHECK: bytes = b"\x01\x01"
-_OFFSET_MASK: int = 0x3FFF
-_MAX_ACCOUNTS: int = 1024
-_ACCOUNT_HEADER_THRESHOLD: int = 0x0F
+# Engine byte at 0x14: 0 = Jet 3 (Access 95/97), 1 = Jet 4 (Access 2000-2003).
+_JET_VERSION_OFFSET: int = 0x14
+_JET3_VERSION: int = 0x00
+_JET4_VERSION: int = 0x01
 
-# Jet version string at 0x9C: "4.0" = Jet 4 (Access 2000+).
-_JET_VERSION_OFFSET: int = 0x9C
-_JET4_VERSION_STRING: bytes = b"4.0"
+# Every page starts with a type byte; a data page names the table-definition
+# page that owns it at offset 4.
+_PAGE_TYPE_DATA: int = 0x01
+_PAGE_TYPE_TABLE: int = 0x02
+_PAGE_OWNER_OFFSET: int = 0x04
+_PAGE_PROBE_SIZE: int = 8
 
-# Account section header offsets.
-_JET4_FIRST_OFFSET: int = 0x0C
-_JET3_FIRST_OFFSET: int = 0x08
+# Row-offset table entry: 13-bit offset plus two flag bits (Jackcess ``TableImpl``).
+_ROW_OFFSET_MASK: int = 0x1FFF
+_ROW_DELETED: int = 0x8000  # deleted row, or the relocated body of an overflowed row
+_ROW_OVERFLOW: int = 0x4000  # the slot holds a pointer (row byte, 3-byte page) to the row body
+_ROW_POINTER_SIZE: int = 4
 
+_ACCOUNT_COLUMNS: frozenset[str] = frozenset({"FGroup", "Name", "Password", "SID"})
+_ADMINS_GROUP: str = "Admins"
 _BUILTIN_USERS: frozenset[str] = frozenset({"admin", "engine", "creator", "guest"})
 _BUILTIN_GROUPS: frozenset[str] = frozenset({"admins", "users", "guests"})
 
@@ -348,108 +358,201 @@ def is_mdw(data: bytes) -> bool:
     return len(data) >= end and data[_MDW_SIGNATURE_OFFSET:end] == _MDW_SIGNATURE
 
 
-def _is_jet4(data: bytes) -> bool:
-    """Return True if the MDW is Jet 4 (Access 2000+), False for Jet 3."""
-    end = _JET_VERSION_OFFSET + len(_JET4_VERSION_STRING)
-    return len(data) >= end and data[_JET_VERSION_OFFSET:end] == _JET4_VERSION_STRING
+@dataclass(frozen=True)
+class _JetLayout:
+    """Per-engine page geometry (mdbtools ``HACKING``, Jackcess ``JetFormat``; confirmed on engine-written files)."""
+
+    page_size: int
+    data_row_count: int  # data page: row count, followed by the row-offset table
+    table_row_count: int  # table definition: number of live rows
+    table_column_count: int
+    table_index_count: int
+    table_columns: int  # table definition: first index entry; the column entries follow them
+    index_entry_size: int
+    column_entry_size: int
+    column_number: int  # within a column entry: column number, which is also its null-mask bit
+    column_var_index: int  # within a column entry: position in a row's variable-offset table
+    width: int  # bytes per in-row count or offset, and per column-name length prefix
+    encoding: str
 
 
-def _decode_name(data: bytes | bytearray, *, jet4: bool) -> str:
-    """Decode an account name from the decrypted section."""
-    enc = "utf-16-le" if jet4 else "cp1252"
-    return bytes(data).decode(enc, errors="replace").rstrip("\x00")
+_JET3 = _JetLayout(page_size=0x800, data_row_count=0x08, table_row_count=12, table_column_count=25, table_index_count=31, table_columns=43, index_entry_size=8, column_entry_size=18, column_number=1, column_var_index=3, width=1, encoding="cp1252")
+_JET4 = _JetLayout(page_size=0x1000, data_row_count=0x0C, table_row_count=16, table_column_count=45, table_index_count=51, table_columns=63, index_entry_size=12, column_entry_size=25, column_number=5, column_var_index=7, width=2, encoding="utf-16-le")
+_LAYOUTS: dict[int, _JetLayout] = {_JET3_VERSION: _JET3, _JET4_VERSION: _JET4}
 
 
-def _decrypt_account_section(data: bytes, *, is_jet4: bool) -> bytearray | None:
-    """Decrypt the MDW account section using header-derived RC4 key."""
-    base_offset = _JET4_ACCOUNT_SECTION_OFFSET if is_jet4 else _JET3_ACCOUNT_SECTION_OFFSET
-    if len(data) < base_offset + _ACCOUNT_SECTION_SIZE:
+@dataclass(frozen=True)
+class _JetColumn:
+    """Where one column lives inside a row."""
+
+    number: int
+    var_index: int
+
+
+@dataclass(frozen=True)
+class _JetTable:
+    """A table definition: its page, declared row count, and columns by name."""
+
+    page: int
+    row_count: int
+    columns: dict[str, _JetColumn]
+
+
+@dataclass(frozen=True)
+class _JetRow:
+    """A row split into its null mask and variable-length column offsets."""
+
+    body: bytes
+    column_count: int
+    null_mask: bytes
+    offsets: list[int]
+
+    def flag(self, column: _JetColumn) -> bool:
+        """Null-mask bit: set when the column holds a value; for a boolean column it is the value."""
+        return column.number < self.column_count and bool(self.null_mask[column.number // 8] >> (column.number % 8) & 1)
+
+    def value(self, column: _JetColumn) -> bytes | None:
+        """Bytes of a variable-length column, or ``None`` when it is null or out of range."""
+        if not self.flag(column) or column.var_index + 1 >= len(self.offsets):
+            return None
+        start, end = self.offsets[column.var_index], self.offsets[column.var_index + 1]
+        return self.body[start:end] if start <= end <= len(self.body) else None
+
+
+class _JetFile:
+    """Read-only view of a Jet 3/4 database: decoded pages, table definitions, rows."""
+
+    def __init__(self, data: bytes, layout: _JetLayout) -> None:
+        """Recover the page-encoding key from the RC4-obfuscated header."""
+        self._data = data
+        self.layout = layout
+        header = _rc4(_MDW_RC4_KEY, data[_MDW_RC4_REGION_START : _MDW_RC4_REGION_START + _MDW_RC4_REGION_LEN])
+        self._key = _uint(header, _MDW_ENCODING_KEY_OFFSET - _MDW_RC4_REGION_START, _MDW_ENCODING_KEY_SIZE)
+        self.page_count = len(data) // layout.page_size
+
+    def page(self, number: int, size: int | None = None) -> bytes:
+        """Return the first ``size`` decoded bytes of page ``number`` (the whole page by default).
+
+        An encoded database RC4-encrypts every page after the header with
+        ``encoding_key XOR page_number``; a zero key means the pages are plain.
+        """
+        start = number * self.layout.page_size
+        raw = self._data[start : start + (size or self.layout.page_size)]
+        if self._key == 0:
+            return raw
+        return _rc4((self._key ^ number).to_bytes(_MDW_ENCODING_KEY_SIZE, "little"), raw)
+
+    def table(self, number: int) -> _JetTable | None:
+        """Read the column list from the table-definition page ``number``."""
+        layout = self.layout
+        page = self.page(number)
+        column_count = _uint(page, layout.table_column_count, 2)
+        entries = layout.table_columns + _uint(page, layout.table_index_count, 4) * layout.index_entry_size
+        cursor = entries + column_count * layout.column_entry_size
+        columns: dict[str, _JetColumn] = {}
+        for index in range(column_count):
+            name_end = cursor + layout.width + _uint(page, cursor, layout.width)
+            if name_end > len(page):
+                return None
+            entry = entries + index * layout.column_entry_size
+            name = page[cursor + layout.width : name_end].decode(layout.encoding, errors="replace")
+            columns[name] = _JetColumn(number=_uint(page, entry + layout.column_number, 2), var_index=_uint(page, entry + layout.column_var_index, 2))
+            cursor = name_end
+        return _JetTable(page=number, row_count=_uint(page, layout.table_row_count, 4), columns=columns)
+
+    def find_table(self, required: frozenset[str]) -> tuple[_JetTable, list[int]] | None:
+        """Locate the table that has every ``required`` column, with the data pages it owns."""
+        tables: list[int] = []
+        owned: dict[int, list[int]] = {}
+        for number in range(1, self.page_count):
+            head = self.page(number, _PAGE_PROBE_SIZE)
+            if head[0] == _PAGE_TYPE_TABLE:
+                tables.append(number)
+            elif head[0] == _PAGE_TYPE_DATA:
+                owned.setdefault(_uint(head, _PAGE_OWNER_OFFSET, 4), []).append(number)
+        for number in tables:
+            table = self.table(number)
+            if table is not None and required.issubset(table.columns):
+                return table, owned.get(number, [])
         return None
 
-    header_region = _rc4(_MDW_RC4_KEY, data[_MDW_RC4_REGION_START : _MDW_RC4_REGION_START + _MDW_RC4_REGION_LEN])
-    key_start = _MDW_ENCODING_KEY_OFFSET - _MDW_RC4_REGION_START
-    xor_key = bytes(header_region[key_start : key_start + _MDW_ENCODING_KEY_SIZE])
+    def rows(self, pages: list[int]) -> Iterator[_JetRow]:
+        """Yield every live row stored on the given data pages."""
+        for number in pages:
+            page = self.page(number)
+            for slot in range(_uint(page, self.layout.data_row_count, 2)):
+                body = self._live_row(page, slot)
+                row = None if body is None else _crack_row(self.layout, body)
+                if row is not None:
+                    yield row
 
-    rc4_key = _find_xor_base(data, base_offset, xor_key)
-    if rc4_key is None:
+    def _live_row(self, page: bytes, slot: int) -> bytes | None:
+        """Return the body of a live row, following the pointer when the engine relocated it."""
+        entry = _row_slot(self.layout, page, slot)
+        if entry is None or entry[0] & _ROW_DELETED:
+            return None
+        flags, body = entry
+        if not flags & _ROW_OVERFLOW:
+            return body
+        target = _uint(body, 1, _ROW_POINTER_SIZE - 1)
+        if len(body) < _ROW_POINTER_SIZE or not 0 < target < self.page_count:
+            return None
+        moved = _row_slot(self.layout, self.page(target), body[0])
+        return None if moved is None or moved[0] & _ROW_OVERFLOW else moved[1]
+
+
+def _uint(buf: bytes, offset: int, size: int) -> int:
+    """Read a little-endian unsigned integer."""
+    return int.from_bytes(buf[offset : offset + size], "little")
+
+
+def _row_slot(layout: _JetLayout, page: bytes, slot: int) -> tuple[int, bytes] | None:
+    """Return ``(flags, bytes)`` for one entry of a data page's row-offset table."""
+    entry = layout.data_row_count + 2 + 2 * slot
+    if slot >= _uint(page, layout.data_row_count, 2) or entry + 2 > len(page):
         return None
-
-    section = data[base_offset : base_offset + _ACCOUNT_SECTION_SIZE]
-    return bytearray(_rc4(rc4_key, section))
-
-
-def _find_xor_base(data: bytes, base_offset: int, initial_key: bytes) -> bytes | None:
-    """Brute-force byte 0 of the RC4 key to find the CRC 0x0101 sentinel."""
-    key = bytearray(initial_key)
-    for candidate in range(_RC4_STATE_SIZE):
-        key[0] = candidate
-        decrypted = _rc4(bytes(key), data[base_offset : base_offset + _UTF16LE_CHAR_SIZE])
-        if decrypted == _CRC_CHECK:
-            return bytes(key)
-    return None
+    raw = _uint(page, entry, 2)
+    # Rows are allocated downwards from the end of the page, so a row ends
+    # where the row of the previous slot starts.
+    end = len(page) if slot == 0 else _uint(page, entry - 2, 2) & _ROW_OFFSET_MASK
+    return raw & ~_ROW_OFFSET_MASK, page[raw & _ROW_OFFSET_MASK : end]
 
 
-def _build_account_offsets(section: bytearray, *, is_jet4: bool) -> tuple[int, list[tuple[int, int]]]:
-    """Parse the account offset table from the decrypted section header."""
-    file_offset = _JET4_FIRST_OFFSET if is_jet4 else _JET3_FIRST_OFFSET
-    first_len = int.from_bytes(section[4:6], "little")
-    if is_jet4:
-        first_len *= _UTF16LE_CHAR_SIZE
-    count = int.from_bytes(section[file_offset : file_offset + _UTF16LE_CHAR_SIZE], "little")
-    file_offset += _UTF16LE_CHAR_SIZE
+def _crack_row(layout: _JetLayout, body: bytes) -> _JetRow | None:
+    """Split a row into its null mask and variable-offset table, both stored at its tail.
 
-    offsets: list[tuple[int, int]] = []
-    if count > 0 and first_len > 0:
-        raw = int.from_bytes(section[file_offset : file_offset + _UTF16LE_CHAR_SIZE], "little")
-        offsets.append((raw & _OFFSET_MASK, first_len))
-
-    for _ in range(1, min(count, _MAX_ACCOUNTS)):
-        prev = int.from_bytes(section[file_offset : file_offset + _UTF16LE_CHAR_SIZE], "little") & _OFFSET_MASK
-        file_offset += _UTF16LE_CHAR_SIZE
-        if file_offset + _UTF16LE_CHAR_SIZE > len(section):
-            break
-        if section[file_offset + 1] <= _ACCOUNT_HEADER_THRESHOLD:
-            cur = int.from_bytes(section[file_offset : file_offset + _UTF16LE_CHAR_SIZE], "little") & _OFFSET_MASK
-            length = (prev - cur - 1) & _OFFSET_MASK
-            if cur == 0 or length == 0:
-                break
-            offsets.append((cur, length))
-
-    return first_len, offsets
+    Layout: column count, fixed data, variable data, then (read backwards from
+    the end) the null mask, the variable-column count, and one offset per
+    variable column plus a final end-of-data offset.
+    """
+    width = layout.width
+    column_count = _uint(body, 0, width)
+    mask_start = len(body) - (column_count + 7) // 8
+    count_at = mask_start - width
+    if count_at < width:
+        return None
+    var_count = _uint(body, count_at, width)
+    if count_at - (var_count + 1) * width < width:
+        return None
+    offsets = [_uint(body, count_at - (index + 1) * width, width) for index in range(var_count + 1)]
+    return _JetRow(body=body, column_count=column_count, null_mask=body[mask_start:], offsets=offsets)
 
 
-def _parse_account(section: bytearray, acc_offset: int, acc_length: int, *, is_jet4: bool) -> MdwAccount:
-    """Decode one account entry from the decrypted section."""
-    if is_jet4:
-        name_length = section[acc_offset + acc_length - 6] - _UTF16LE_CHAR_SIZE
-        pw_off = section[acc_offset + acc_length - 8]
-        pw_len = _JET4_FIELD_SIZE
-        pid_off = section[acc_offset + acc_length - 6]
-    else:
-        name_length = section[acc_offset + acc_length - 3] - 1
-        pw_off = section[acc_offset + acc_length - 4]
-        pw_len = _JET3_FIELD_SIZE
-        pid_off = section[acc_offset + acc_length - 3]
-
-    pid_length = pw_off - pid_off
-    name_skip = _UTF16LE_CHAR_SIZE if is_jet4 else 1
-    name_data = section[acc_offset + name_skip : acc_offset + name_skip + name_length]
-    acc_name = _decode_name(name_data, jet4=is_jet4)
-
-    is_group = (pw_off + pw_len) > acc_length
-    is_builtin = acc_name.lower() in _BUILTIN_USERS or acc_name.lower() in _BUILTIN_GROUPS
-
-    password = ""
-    if not is_group:
-        pw_data = bytes(section[acc_offset + pw_off : acc_offset + pw_off + pw_len])
-        password = decode_password(pw_data, jet3=not is_jet4)
-
-    pid = ""
-    if pid_length > _UTF16LE_CHAR_SIZE:
-        pid_data = bytes(section[acc_offset + pid_off : acc_offset + pid_off + pid_length])
-        pid = decode_pid(pid_data)
-
-    return MdwAccount(name=acc_name, password=password, pid=pid, is_group=is_group, is_builtin=is_builtin)
+def _account(layout: _JetLayout, table: _JetTable, row: _JetRow) -> tuple[MdwAccount, bytes] | None:
+    """Decode one ``MSysAccounts`` row; also returns the raw SID."""
+    raw_name = row.value(table.columns["Name"])
+    if raw_name is None:
+        return None
+    name = raw_name.decode(layout.encoding, errors="replace").rstrip("\x00")
+    sid = row.value(table.columns["SID"]) or b""
+    is_group = row.flag(table.columns["FGroup"])
+    field = None if is_group else row.value(table.columns["Password"])
+    password = "" if field is None or len(field) == 0 else decode_password(field, jet3=layout is _JET3)
+    # The Admins group SID is the workgroup identity, not an obfuscated PID.
+    is_admins = is_group and name == _ADMINS_GROUP
+    pid = decode_pid(sid) if len(sid) > _UTF16LE_CHAR_SIZE and not is_admins else ""
+    is_builtin = name.lower() in _BUILTIN_USERS or name.lower() in _BUILTIN_GROUPS
+    return MdwAccount(name=name, password=password, pid=pid, is_group=is_group, is_builtin=is_builtin), sid
 
 
 def parse_mdw(data: bytes) -> MdwFile | None:
@@ -457,38 +560,34 @@ def parse_mdw(data: bytes) -> MdwFile | None:
 
     Returns ``None`` if the file is not a valid Jet workgroup database.
     Handles both Jet 3 (Access 95/97) and Jet 4 (Access 2000+) formats.
+
+    Accounts are read from every data page owned by the ``MSysAccounts``
+    table, which is located through its table definition rather than at a
+    fixed file offset, so workgroups of any size are enumerated in full.
     """
-    if not is_mdw(data):
+    if not is_mdw(data) or len(data) <= _JET_VERSION_OFFSET:
         return None
-
-    jet4 = _is_jet4(data)
-    section = _decrypt_account_section(data, is_jet4=jet4)
-    if section is None:
+    layout = _LAYOUTS.get(data[_JET_VERSION_OFFSET])
+    if layout is None:
         return None
-
-    first_len, account_offsets = _build_account_offsets(section, is_jet4=jet4)
+    jet = _JetFile(data, layout)
+    located = jet.find_table(_ACCOUNT_COLUMNS)
+    if located is None:
+        return None
+    table, pages = located
 
     accounts: list[MdwAccount] = []
-    workgroup_identity: WorkgroupIdentity | None = None
-
-    for idx, (acc_offset, acc_length) in enumerate(account_offsets):
-        if acc_offset + acc_length > len(section):
+    workgroup: WorkgroupIdentity | None = None
+    payload_size = _WORKGROUP_BLOCKS * _BLOCK_SIZE
+    for row in jet.rows(pages):
+        decoded = _account(layout, table, row)
+        if decoded is None:
             continue
+        account, sid = decoded
+        accounts.append(account)
+        if account.is_group and account.name == _ADMINS_GROUP and len(sid) > payload_size:
+            workgroup = _decode_workgroup_payload(sid[1 : 1 + payload_size])
 
-        if idx == 0:
-            wg_start = acc_offset + first_len + 1
-            wg_skip = _UTF16LE_CHAR_SIZE if jet4 else 1
-            wg_payload_start = wg_start + wg_skip
-            wg_payload_end = wg_payload_start + _WORKGROUP_BLOCKS * _BLOCK_SIZE
-            if wg_payload_end <= len(section):
-                workgroup_identity = _decode_workgroup_payload(bytes(section[wg_payload_start:wg_payload_end]))
-
-            name_data = section[acc_offset : acc_offset + first_len]
-            name_skip = _UTF16LE_CHAR_SIZE if jet4 else 1
-            acc_name = _decode_name(name_data[name_skip:], jet4=jet4)
-            accounts.append(MdwAccount(name=acc_name, password="", pid="", is_group=False, is_builtin=True))
-            continue
-
-        accounts.append(_parse_account(section, acc_offset, acc_length, is_jet4=jet4))
-
-    return MdwFile(jet3=not jet4, accounts=accounts, workgroup=workgroup_identity)
+    if len(accounts) != table.row_count:
+        logger.warning("MSysAccounts declares %d rows but %d were decoded; the account list may be incomplete", table.row_count, len(accounts))
+    return MdwFile(jet3=layout is _JET3, accounts=accounts, workgroup=workgroup)
