@@ -57,6 +57,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- PST/OST: decoded stores carry valid header checksums; the decode step used to change the header and leave its checksum stale, so strict readers rejected every output.
+- PST/OST: `.ost` files in the Outlook 2013+ 4K-page layout are read with the right page geometry. Stores with compressed blocks are reported and never rewritten.
+- PST/OST: a store with no password is no longer reported as "bypassed" with an identical copy; `opt unlock` still writes its decoded copy.
+- PST/OST: the password is found when the message store's heap spans several blocks or uses a multi-level property tree, and a store whose password cannot be examined says so instead of showing no password gate.
+- PST/OST: a store that fails a checksum on a structure that would be rewritten is refused instead of being rewritten around the damage.
+- OneNote: encryption is read from the section's revision store, so page text or an attachment that looks like encryption data no longer makes a plain section appear encrypted, and key data left in freed space is ignored.
+- OneNote: table-of-contents files and unprotected sections report no protection; server-packaged sections are reported as unreadable.
 - PowerPoint 97-2003: a modify password is found, including in decks PowerPoint encrypted with its built-in default password, and `unlock` / `bypass` remove it. The atom is located by its record path; a slide hyperlink is no longer reported as a modify password or damaged by `bypass`.
 - PowerPoint 97-2003: `decrypt` also decrypts the images and restores the document properties, and the output is written as one unencrypted edit, so decrypted presentations open in other readers. Decryption and hash extraction no longer depend on PowerPoint's own record order, and the 40-bit hash line carries the second block of the right object.
 - PowerPoint 97-2003: a locked VBA project is reported, its hashcat 110 hash extracted, and the lock removed.

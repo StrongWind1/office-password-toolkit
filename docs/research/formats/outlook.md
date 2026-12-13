@@ -2,14 +2,14 @@
 
 Outlook Personal Folders (`.pst`) and Offline Storage (`.ost`) files are both **NDB (Node Database) containers** as defined by [MS-PST]. This is a stand-alone, self-contained, structured binary file format with no external dependencies ([MS-PST] §1.3) — it is not OLE/CFB, OPC/ZIP, or ODF-ZIP. Internally, a PST is organized in three layers: the NDB layer (node database, blocks, BTrees, allocation pages), the LTP layer (heap, BTree-on-heap, property contexts, table contexts), and the Messaging layer (message store, folders, messages, attachments) ([MS-PST] §1.3.1). Each PST represents a single message store containing an arbitrary hierarchy of Folder objects, Message objects, and Attachment objects ([MS-PST] §1.3).
 
-Two on-disk format variants exist: **ANSI** (wVer 14 or 15, used by Outlook 97-2003, 32-bit BIDs and IBs) and **Unicode** (wVer >= 23, Outlook 2003+ default, 64-bit BIDs and IBs) ([MS-PST] §2.2.1.2, §2.2.2.6). The variant changes field widths and offsets throughout the NDB layer but does not alter the protection model. A wVer value of 37 specifically indicates the file was written by an Outlook version that supports Windows Information Protection (WIP) and the data MAY have been protected by WIP ([MS-PST] §2.2.2.6). A `.pst` is a standalone local store that the user can carry an advisory open password on; a `.ost` is the offline cache of a server mailbox (Exchange / Microsoft 365), so its access is governed by the mail profile and server credentials rather than a file-local open password. Both use the identical NDB block layout and the same body-cipher mechanism. Neither format derives any encryption key from a user password. The two protection gates documented below are fully independent of each other: the password gate and the body cipher have no interaction.
+Two on-disk format variants exist: **ANSI** (wVer 14 or 15, used by Outlook 97-2003, 32-bit BIDs and IBs) and **Unicode** (wVer >= 23, Outlook 2003+ default, 64-bit BIDs and IBs) ([MS-PST] §2.2.1.2, §2.2.2.6). The variant changes field widths and offsets throughout the NDB layer but does not alter the protection model. A wVer value of 37 specifically indicates the file was written by an Outlook version that supports Windows Information Protection (WIP) and the data MAY have been protected by WIP ([MS-PST] §2.2.2.6). A `.pst` is a standalone local store that the user can carry an advisory open password on; a `.ost` is the offline cache of a server mailbox (Exchange / Microsoft 365), so its access is governed by the mail profile and server credentials rather than a file-local open password. Both use the same body-cipher mechanism and the same logical NDB structures, but not always the same on-disk layout: the `.ost` (and `.nst`) files that Outlook 2013 and later write use a third layout with 4096-byte pages (wVer 36), which [MS-PST] does not describe (see [The 4K-page layout](#the-4k-page-layout-outlook-2013-ost)). Neither format derives any encryption key from a user password. The two protection gates documented below are fully independent of each other: the password gate and the body cipher have no interaction.
 
 ## File Extensions
 
 | Extension | Container | Description | Password Protection Applicable? | Notes |
 |---|---|---|---|---|
 | `.pst` | NDB (Node Database) | Personal Storage Table — local mail store | Yes — CRC-32 advisory password (UI-only, encrypts nothing) + keyless body cipher (permute/cyclic) | Standalone portable file. ANSI (wVer 14/15) or Unicode (wVer >= 23). The primary format documented in [MS-PST]. |
-| `.ost` | NDB (Node Database) | Offline Storage Table — cached Exchange mailbox | Same NDB container as .pst. Access gated by mail profile, not file password. | Uses the identical NDB block layout and body-cipher mechanism as .pst. Advisory open password (PidTagPstPassword) is typically absent because access control is enforced by the mail profile / server credentials. |
+| `.ost` | NDB (Node Database) | Offline Storage Table — cached Exchange mailbox | Same NDB container as .pst. Access gated by mail profile, not file password. | Same NDB structures and body-cipher mechanism as .pst. Outlook 2010 and earlier write the Unicode layout; Outlook 2013 and later write the 4K-page layout (wVer 36), which changes the page size, the block alignment and the block trailer and allows compressed blocks. Advisory open password (PidTagPstPassword) is typically absent because access control is enforced by the mail profile / server credentials. |
 | `.msg` | OLE/CFB | Single Message Item | Can carry IRM (S/MIME or RMS) on the message. No file-level open password. | OLE/CFB compound document — not an NDB container. Defined by [MS-OXMSG]. Stores a single message with properties and attachments as OLE streams. |
 | `.eml` | Text (MIME/RFC 5322) | Email Message | Plaintext MIME — no file-level encryption. May contain S/MIME encrypted body. | Industry-standard plain-text format, not a Microsoft proprietary container. Used for import/export and by non-Outlook clients. |
 | `.oft` | OLE/CFB | Outlook Item Template | Same OLE/CFB as .msg — no file-level open password. | Template for creating new messages/items with pre-filled fields. Same OLE/CFB container and stream layout as .msg. |
@@ -44,7 +44,7 @@ flowchart TD
 
   VALID --> VER{"wVer\nat offset 0x000A?"}
   VER -->|"14 or 15"| ANSI["ANSI format\nbSentinel @ 0x01CC\nbCryptMethod @ 0x01CD"]
-  VER -->|">= 23"| UNI["Unicode format\nbSentinel @ 0x0200\nbCryptMethod @ 0x0201"]
+  VER -->|">= 23"| UNI["Unicode format\n(36: 4K-page layout, same header)\nbSentinel @ 0x0200\nbCryptMethod @ 0x0201"]
 
   ANSI --> CRYPT_A{"bCryptMethod?"}
   UNI --> CRYPT_U{"bCryptMethod?"}
@@ -300,6 +300,10 @@ What code needs to extract for each gate — field names, types, locations, and 
   - For `0x02` (cyclic): `CryptCyclic(data, cb, (DWORD)(bid & 0xFFFFFFFF))` — `dwKey` is the lower DWORD of the block's BID
   - Only the `data` field is encoded; `padding` and BLOCKTRAILER are NOT encoded ([MS-PST] §2.2.2.8.3.1.1)
   - Only external (non-internal) data blocks are encoded; internal blocks (XBLOCK, XXBLOCK, SLBLOCK, SIBLOCK) identified by `fInternal` = 1 in the BID are NOT encoded
+- **For writing a decoded copy:**
+  - Each BLOCKTRAILER `dwCRC` covers the block data as stored, so every decoded block needs its `dwCRC` recomputed over the plaintext bytes
+  - Setting `bCryptMethod` to `0x00` changes a byte that both header checksums cover: recompute `dwCRCPartial` (471 bytes from offset 0x0008, stored at 0x0004) and, in a Unicode header, `dwCRCFull` (516 bytes from offset 0x0008, stored at 0x020C). A reader that validates the header (libpff does) rejects the file otherwise
+  - A checksum that already fails in the input must not be replaced by a matching one: that would present a damaged header, page or block as sound. The toolkit checks the header checksums, the pages it follows and every block it is about to rewrite, and refuses to write a copy when one of them fails
 
 #### ⚪ Advisory Open Password
 
@@ -308,7 +312,8 @@ What code needs to extract for each gate — field names, types, locations, and 
 - **Extract:**
   - `PidTagPstPassword` — `PtypInteger32` (4 bytes, LE) — the CRC-32 hash of the password text
 - **To verify a candidate password:** compute `ComputeCRC(0, password_bytes, len)` per [MS-PST] §5.3 and compare the result against the stored value
-- **To remove the password:** set `PidTagPstPassword` to `0x00000000` or delete the property from the PC
+- **To remove the password:** set `PidTagPstPassword` to `0x00000000` or delete the property from the PC. The value sits in a data block, so that block's BLOCKTRAILER `dwCRC` has to be recomputed over the re-encoded bytes
+- **Where the record can be:** the message store's data is usually one data block, but it can be a data tree (`bidData` names an XBLOCK or XXBLOCK), in which case the heap spans several blocks and the high bits of an HID select the block. The PC's BTH can have index levels (`bIdxLevels` > 0) above its leaf records. The property is optional: a store without it has no password
 
 ### CRC-32 Algorithm — ComputeCRC ([MS-PST] §5.3)
 
@@ -513,15 +518,37 @@ The password gate and the body cipher are completely independent mechanisms. The
 
 #### OST-specific considerations
 
-The [MS-PST] specification applies to `.pst` files specifically. The `.ost` (Offline Storage Table) format uses the same NDB container structure and the same body cipher mechanism, but `.ost` files are bound to a mail profile and server mailbox rather than being standalone stores. The advisory open password (`PidTagPstPassword`) is typically absent from `.ost` files because access control is enforced by the mail profile / server credentials, not a file-local password gate. The body cipher (`bCryptMethod`) operates identically in `.ost` files.
+The [MS-PST] specification applies to `.pst` files specifically. The `.ost` (Offline Storage Table) format uses the same logical NDB structures and the same body cipher mechanism (in the Unicode layout up to Outlook 2010, in the 4K-page layout described below from Outlook 2013 on), but `.ost` files are bound to a mail profile and server mailbox rather than being standalone stores. The advisory open password (`PidTagPstPassword`) is typically absent from `.ost` files because access control is enforced by the mail profile / server credentials, not a file-local password gate. The body cipher (`bCryptMethod`) operates identically in `.ost` files.
 
 #### Block sizing constraints
 
 Blocks are the fundamental units of data storage at the NDB layer ([MS-PST] §2.2.2.8). They are allocated in sizes that are multiples of 64 bytes, aligned on 64-byte boundaries. The maximum size of any block is 8192 bytes (8 KB). The maximum raw data capacity of a single data block is 8176 bytes (Unicode: 8192 - 16 byte BLOCKTRAILER) or 8180 bytes (ANSI: 8192 - 12 byte BLOCKTRAILER). When a node's data exceeds this, it is stored in a data tree using XBLOCK (level 1) and XXBLOCK (level 2) structures, which are internal blocks containing arrays of BIDs pointing to the actual data blocks ([MS-PST] §2.2.2.8.3.2).
 
+#### The 4K-page layout (Outlook 2013+ `.ost`)
+
+[MS-PST] stops at the Unicode layout. The layout below is the one the libpff format notes ("64-bit 4k page") and the XstReader source describe for `wVer` 36; no sample of it is in this project's corpus. The header is the Unicode header and the entry formats are the Unicode ones except where noted.
+
+| Structure | Unicode (wVer 23) | 4K-page (wVer 36) |
+|---|---|---|
+| Page size | 512 | 4096 |
+| BTPAGE entry area | 488 bytes | 4056 bytes |
+| `cEnt`, `cEntMax` | 1 byte each at 488, 489 | 2 bytes each at 4056, 4058 |
+| `cbEnt`, `cLevel` | 1 byte each at 490, 491 | 1 byte each at 4060, 4061 |
+| PAGETRAILER | 16 bytes at 496: `ptype`, `ptypeRepeat`, `wSig`, `dwCRC`, `bid` | 24 bytes at 4072: the same fields, then 8 unknown bytes |
+| Page `dwCRC` covers | the first 496 bytes | the first 4072 bytes |
+| Leaf BBTENTRY (24 bytes) | `BREF`, `cb`(2), `cRef`(2), padding(4) | `BREF`, stored size(2), inflated size(2), `cRef`(2), padding(2) |
+| Block alignment | 64 bytes | 512 bytes |
+| BLOCKTRAILER | 16 bytes: `cb`, `wSig`, `dwCRC`, `bid` | 24 bytes: the same fields, then unknown(2), inflated size(2), unknown(4) |
+| Block data | stored as is | stored as is, or zlib-compressed when the inflated size differs from `cb` |
+| HID | type(5), index(11), block index(16) | type(5), index(14), block index(13) |
+
+In a compressed block, `cb` and `dwCRC` describe the compressed bytes. Compression wraps the body-encoded bytes, so a reader inflates first and decodes second. [MS-PST] also defines `wVer` 37 (a Unicode store written by a WIP-capable Outlook) without giving it another page size, so `wVer` alone does not settle the page size for values of 36 and above; the type bytes in the trailer of the two BTree root pages do.
+
+The toolkit reads this layout, including compressed blocks. It rewrites blocks that are stored uncompressed (password strip, body decode). It does not rewrite compressed blocks: a strip whose target block is compressed, and a body decode of a store that holds any compressed data block, are refused before anything is written.
+
 #### File magic and validation
 
-The first 4 bytes of a PST file MUST be `0x21, 0x42, 0x44, 0x4E` — the ASCII string `"!BDN"` ([MS-PST] §2.2.2.6). The `wMagicClient` field at offset 0x0008 MUST be `0x53, 0x4D` (`"SM"`). Together these two magic values uniquely identify a file as a PST/OST. The `dwCRCPartial` (offset 0x0004) provides integrity for the initial header fields; in Unicode PSTs, `dwCRCFull` (offset 0x020C) provides integrity for the expanded header region.
+The first 4 bytes of a PST file MUST be `0x21, 0x42, 0x44, 0x4E` — the ASCII string `"!BDN"` ([MS-PST] §2.2.2.6). The `wMagicClient` field at offset 0x0008 MUST be `0x53, 0x4D` (`"SM"`) in a PST; the libpff format notes record `"SO"` there for an OST. Detection relies on `dwMagic` alone. The `dwCRCPartial` (offset 0x0004) provides integrity for the initial header fields; in Unicode PSTs, `dwCRCFull` (offset 0x020C) provides integrity for the expanded header region.
 
 #### Product behavior
 

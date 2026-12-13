@@ -117,6 +117,47 @@ def password_crc(password: bytes) -> int:
     return pst_crc32(password, seed=0)
 
 
+# --- NDB header checksums ([MS-PST] Section 2.2.2.6) ---
+
+# Both header checksums start at wMagicClient (offset 8) and use the Section 5.3
+# CRC. dwCRCPartial (offset 4) covers the next 471 bytes in every dialect. The
+# Unicode header adds dwCRCFull (offset 524), which covers the 516 bytes from
+# wMagicClient through bidNextB. bCryptMethod lies inside both ranges (offset
+# 0x1CD in the ANSI header, 0x201 in the Unicode one), so a header edit has to be
+# followed by a fresh checksum.
+HEADER_CRC_START: Final = 8
+HEADER_CRC_PARTIAL_OFFSET: Final = 4
+HEADER_CRC_PARTIAL_LENGTH: Final = 471
+HEADER_CRC_FULL_OFFSET: Final = 524
+HEADER_CRC_FULL_LENGTH: Final = 516
+
+
+def header_crc_partial(header: bytes) -> int:
+    """Return ``dwCRCPartial`` for an NDB header ([MS-PST] Section 2.2.2.6).
+
+    Args:
+        header: The file's leading bytes, at least 479 of them.
+
+    Returns:
+        The CRC of the 471 bytes that start at ``wMagicClient``.
+
+    """
+    return pst_crc32(header[HEADER_CRC_START : HEADER_CRC_START + HEADER_CRC_PARTIAL_LENGTH])
+
+
+def header_crc_full(header: bytes) -> int:
+    """Return ``dwCRCFull`` for a Unicode NDB header ([MS-PST] Section 2.2.2.6).
+
+    Args:
+        header: The file's leading bytes, at least 524 of them.
+
+    Returns:
+        The CRC of the 516 bytes that start at ``wMagicClient``.
+
+    """
+    return pst_crc32(header[HEADER_CRC_START : HEADER_CRC_START + HEADER_CRC_FULL_LENGTH])
+
+
 # --- NDB body cipher tables ([MS-PST] Section 5.1) ---
 
 # mpbbCrypt[768] from [MS-PST] Section 5.1, reproduced verbatim as its three
